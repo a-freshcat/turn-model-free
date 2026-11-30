@@ -591,7 +591,16 @@ async def _plugin_chat(body: ChatRequest, request: Request):
     """把 12 家的对话转发给插件网关，按客户端要求做流式或整体透传。"""
     gateway: PluginGateway = request.app.state.web.plugin
     guard = request.app.state.web.protection
-    await guard.before_send()
+    provider = PluginGateway.provider_of(body.model)
+    stream = body.stream is True
+    headers = {"Cache-Control": "no-store", "X-Accel-Buffering": "no"}
+    try:
+        await guard.before_send(provider)
+    except ProtectionBlocked as exc:
+        if exc.code != 'codearts_paused' or not stream:
+            raise
+        return Response(encode_event(error_body(exc.message, exc.code)) + DONE,
+                        media_type="text/event-stream", headers=headers)
     payload = body.model_dump(mode="json", exclude_none=True)
     # channel-pack only accepts system messages for instructions.
     for message in payload["messages"]:
@@ -602,9 +611,6 @@ async def _plugin_chat(body: ChatRequest, request: Request):
     except PluginGatewayError as exc:
         await guard.observe_failure('plugin_transport')
         return error_response(503, str(exc), "plugin_gateway_unavailable", "api_error")
-    provider = PluginGateway.provider_of(body.model)
-    stream = body.stream is True
-    headers = {"Cache-Control": "no-store", "X-Accel-Buffering": "no"}
     status = upstream.status_code
     media_type = upstream.headers.get("content-type", "")
     if status != 200 or not stream or media_type.partition(";")[0].strip().lower() == "application/json":

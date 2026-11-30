@@ -14,6 +14,14 @@ vendor/channel-pack/
 .gateway-api-key
 # 手工改文件前的备份
 *.bak
+*.bak-*
+.gateway-body-structure.json
+.gateway-protection.json
+.tmf-*-task.json
+400-raw.txt
+TurnModelFree.exe
+docs/qa/
+task-reports/
 
 .gateway-images/
 

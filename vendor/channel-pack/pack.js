@@ -32796,6 +32796,26 @@ function errorDetail(body) {
   }
   return body;
 }
+// codearts-error-detail: transport reviewed codes and fixed categories only.
+function codeartsUpstreamErrorDetail(text) {
+  if (typeof text !== "string" || text.length > 65536) return "";
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return "";
+  }
+  const error = parsed?.error ?? parsed;
+  const code = error?.error_code ?? error?.errorCode ?? error?.code;
+  const message = error?.error_msg ?? error?.errorMessage ?? error?.message ?? error?.msg;
+  const detail = typeof message === "string" ? message.slice(0, 4096) : "";
+  const knownCode = ["TM.00000001", "APIGW.0301", "ModelArts.4401"].includes(code) ? `error_code=${code}` : "";
+  let reason = "";
+  if (code === "APIGW.0301" || /\b(?:forbidden|unauthori[sz]ed|permission|IAM)\b|not authorized|access denied|token expired|无权|未授权|权限不足|鉴权失败|认证失败/i.test(detail)) reason = "reason=permission";
+  else if (code === "ModelArts.4401" || /\bquota\b|额度不足|额度已用完|配额耗尽/i.test(detail)) reason = "reason=quota";
+  else if (/网络繁忙|服务暂时不可用|暂时拥塞|temporarily unavailable|server (?:is )?busy|service unavailable|try again later|overloaded/i.test(detail)) reason = "reason=busy";
+  return [knownCode, reason].filter(Boolean).join("; ");
+}
 function httpErrorCode(status, body) {
   if (status === 401 || status === 403) return "AUTH";
   const detail = errorDetail(body);
@@ -33256,6 +33276,13 @@ var CodeArtsAdapter = class extends LlmAdapter {
         }
       } else {
         const errorText = await response.text().catch(() => "");
+        if (response.status === 403) {
+          const detail = codeartsUpstreamErrorDetail(errorText);
+          const code = detail.endsWith("reason=busy") ? "SERVER"
+            : detail.endsWith("reason=quota") ? QUOTA_EXCEEDED_CODE : "PERMISSION_DENIED";
+          const message = `codearts: model request failed with HTTP 403` + (detail ? ` (${detail})` : "");
+          throw new LlmError2(message, code, { status: 403 });
+        }
         if (isAuthError(response.status, errorText) && !authRefreshed) {
           authRefreshed = true;
           await this.options.refresh();

@@ -46,16 +46,22 @@ class PluginRejection:
     message: str
     status: int | None
     protection_reason: str
+    detail: str = ""
 
     def payload(self) -> dict:
-        error = {"code": self.code, "message": self.message, "type": "permission_error"}
+        message = self.message + (f"（上游：{self.detail}）" if self.detail else "")
+        kind = {"upstream_transient": "server_error", "upstream_quota_exhausted": "insufficient_quota"}
+        error = {"code": self.code, "message": message, "type": kind.get(self.code, "permission_error")}
         if self.status is not None:
             error["status"] = self.status
+        if self.detail:
+            error["upstream_detail"] = self.detail
         return {"error": error}
 
     async def observe(self, guard) -> None:
         logging.getLogger("gateway.plugin").warning(
-            "Plugin rejection: code=%s upstream_status=%s", self.code, self.status)
+            "Plugin rejection: code=%s upstream_status=%s detail=%s",
+            self.code, 403 if self.code == "upstream_transient" else self.status, self.detail or "-")
         await guard.observe_failure(self.protection_reason)
 
 
@@ -79,9 +85,35 @@ def plugin_rejection(provider: str, raw: bytes, http_status: int = 200) -> Plugi
     if provider == "buddy" and (error.get("code") in (11128, "11128") or UNAPPROVED.search(message)):
         return PluginRejection("upstream_channel_rejected", "Buddy 上游拒绝此调用渠道。", status, "channel_11128")
     if provider == "codearts" and (status == 403 or (status is None and
-            re.fullmatch(r"codearts: model request failed with HTTP 403\s*", message))):
-        return PluginRejection("upstream_forbidden", "CodeArts 上游拒绝访问。", 403, "http_403")
+            re.fullmatch(r"codearts: model request failed with HTTP 403(?: \(.*\))?\s*", message))):
+        detail = _upstream_detail(message)
+        if _looks_transient(message):
+            return PluginRejection("upstream_transient", "CodeArts 上游暂时拥塞，请稍后重试。",
+                                   503, "http_5xx_transient", detail)
+        if _QUOTA_HINT.search(message):
+            return PluginRejection("upstream_quota_exhausted", "CodeArts 上游报告额度不足。",
+                                   403, "codearts_http_403", detail)
+        return PluginRejection("upstream_forbidden", "CodeArts 上游拒绝访问。",
+                               403, "codearts_http_403", detail)
     return None
+
+
+_CODEARTS_ERROR_CODE = re.compile(r"(?:^|[;(]\s*)(?:error_code|errorCode|code)=(TM\.00000001|APIGW\.0301|ModelArts\.4401)(?=\s*[;)]|$)")
+_PERMISSION_HINT = re.compile(r"APIGW\.0301|\b(?:forbidden|unauthori[sz]ed|permission|IAM)\b|not authorized|access denied|token expired|无权|未授权|权限不足|鉴权失败|认证失败", re.I)
+_QUOTA_HINT = re.compile(r"ModelArts\.4401|\bquota\b|额度不足|额度已用完|配额耗尽", re.I)
+_TRANSIENT_HINT = re.compile(r"reason=busy\b|网络繁忙|服务暂时不可用|暂时拥塞|temporarily unavailable|server (?:is )?busy|service unavailable|try again later|overloaded", re.I)
+
+
+def _upstream_detail(message: str) -> str:
+    """Expose only recognized vendor error codes. Free-form values stay upstream."""
+    match = _CODEARTS_ERROR_CODE.search(message[:4096])
+    return match[1] if match else ""
+
+
+def _looks_transient(message: str) -> bool:
+    evidence = message[:4096]
+    return (not _PERMISSION_HINT.search(evidence) and not _QUOTA_HINT.search(evidence)
+            and bool(_TRANSIENT_HINT.search(evidence)))
 
 
 def dsh_home() -> Path:

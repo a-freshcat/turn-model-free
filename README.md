@@ -23,6 +23,23 @@ Python 3.10+、FastAPI、Uvicorn、httpx 异步实现。支持离线模拟号池
 Antigravity 候选项目、稳定性证据及尚未实测的边界见
 [源码与文档对比记录](docs/research/2026-11-05-antigravity-stability.md)。
 
+### CodeArts 403 与调用保护
+
+CodeArts 用 HTTP 403 报告已确认的临时拥塞时，网关将它归为暂时不可用。普通请求收到 `503 upstream_transient`，流式请求收到终止错误事件。诊断仅保留已知错误码和固定分类，厂商原文不进入网关输出。
+
+普通 403 无法单独区分权限、额度和临时故障。CodeArts 在 60 秒内累计三次非临时 403 时暂停该渠道，管理页可在检查原因后恢复。三次沿用网关已有的故障阈值，给孤立故障留出余地，同时限制反复请求已拒绝的上游。明确的账号限制和手动全局暂停仍受原有保护处理。
+
+下列验证使用 `.venv` 和 `.vendor`。端到端测试启动一个只监听回环地址的真实网关，上游使用模拟响应。
+
+```powershell
+$env:PYTHONPATH = "$PWD;$PWD\.vendor"
+.\.venv\Scripts\python.exe tests/verify_pause_behavior.py
+.\.venv\Scripts\python.exe tests/verify_pause_e2e.py
+node tests/codearts-error-detail.test.mjs
+```
+
+修复以独立 Git 提交保存。从基线重现时可使用 `git cherry-pick <修复提交>`。回滚时使用 `git revert <修复提交>`，然后重启网关以重新载入 Python 和渠道桥。真实账号、密钥、暂停状态和本机日志留在工作目录的运行时文件中，由各自的管理操作处理。
+
 ## 2. 完整项目目录
 
 ```text

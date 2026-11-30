@@ -42,17 +42,29 @@ class PluginRejectionTests(unittest.IsolatedAsyncioTestCase):
             json={'model': f'{channel}/fixture-model', 'stream': stream,
                   'messages': [{'role': 'user', 'content': 'fixture'}]})
 
-    async def test_codearts_http_rejection_preserves_status_and_pauses_dispatch(self):
-        self.plugin.chat.return_value = httpx.Response(403, json={'error': {
-            'code': 'AUTH', 'message': 'codearts: model request failed with HTTP 403 fixture-secret'}})
+    async def test_codearts_http_rejection_preserves_status_and_pauses_only_codearts(self):
+        def rejection(*args, **kwargs):
+            return httpx.Response(403, json={'error': {
+                'code': 'AUTH', 'message': 'codearts: model request failed with HTTP 403 fixture-secret'}})
+        self.plugin.chat.side_effect = rejection
         response = await self.request()
         self.assertEqual(response.status_code, 403)
         self.assertEqual(response.json()['error']['code'], 'upstream_forbidden')
         self.assertNotIn('fixture-secret', response.text)
-        self.assertTrue(self.guard.paused)
-        self.assertEqual(self.guard.http_status, 403)
-        self.assertEqual((await self.request()).json()['error']['code'], 'dispatch_paused')
-        self.plugin.chat.assert_awaited_once()
+        self.assertFalse(self.guard.codearts_paused)
+        await self.request()
+        self.assertFalse(self.guard.codearts_paused)
+        await self.request()
+        self.assertTrue(self.guard.codearts_paused)
+        self.assertFalse(self.guard.paused)
+        self.assertEqual((await self.request()).json()['error']['code'], 'codearts_paused')
+        self.assertEqual(self.plugin.chat.await_count, 3)
+        self.plugin.chat.side_effect = None
+        self.plugin.chat.return_value = httpx.Response(200, json={'choices': []})
+        self.assertEqual((await self.request('buddy')).status_code, 200)
+        self.assertTrue(DispatchProtection(self.guard.path).codearts_paused)
+        await self.guard.resume()
+        self.assertFalse(DispatchProtection(self.guard.path).codearts_paused)
 
     async def test_pre_stream_http_rejection_sends_terminal_sse(self):
         self.plugin.chat.return_value = httpx.Response(403, json={'error': {
@@ -64,7 +76,7 @@ class PluginRejectionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((terminal['code'], terminal['status']), ('upstream_forbidden', 403))
         self.assertNotIn('403', terminal['message'])
         self.assertTrue(response.content.endswith(DONE))
-        self.assertTrue(self.guard.paused)
+        self.assertFalse(self.guard.paused)
 
     async def test_codearts_sse_without_status_uses_known_adapter_message(self):
         event = encode_event({'choices': [], 'error': {'code': 'AUTH',
@@ -74,7 +86,7 @@ class PluginRejectionTests(unittest.IsolatedAsyncioTestCase):
         response = await self.request(stream=True)
         terminal = json.loads(response.content.splitlines()[0].removeprefix(b'data: '))['error']
         self.assertEqual((terminal['code'], terminal['status']), ('upstream_forbidden', 403))
-        self.assertTrue(self.guard.paused)
+        self.assertFalse(self.guard.paused)
 
     async def test_buddy_segmented_stream_retains_prior_frames_and_reports_rejection(self):
         text = encode_event({'choices': [{'delta': {'content': 'fixture content about an unapproved channel'}}]})

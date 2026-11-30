@@ -34,6 +34,8 @@ class ProtectionBlocked(Exception):
         self.code, self.status, self.retry_after = code, status, retry_after
         self.message = ('本机调用频率或并发已达上限，请稍后再试。' if status == 429
                         else '模型调用已暂停。请在管理页复制诊断信息，发给 AI 或维护者排查后再恢复。')
+        if code == 'codearts_paused':
+            self.message = 'CodeArts 连续被上游拒绝，已暂停该渠道。请在管理页核对后恢复。'
         super().__init__(self.message)
 
     def response(self):
@@ -58,6 +60,8 @@ class DispatchProtection:
         self.active = {}
         self.starts, self.failures = deque(), deque()
         self.network_failures = deque()
+        self.codearts_failures = deque()
+        self.codearts_paused = False
         self.last_issue_at = 0
         self.paused, self.reason, self.occurred_at, self.http_status = False, '', 0, None
         self.persisted = True
@@ -66,6 +70,9 @@ class DispatchProtection:
             if not isinstance(state, dict) or type(state.get('paused')) is not bool:
                 raise ValueError('invalid state')
             self.paused = state['paused']
+            self.codearts_paused = state.get('codearts_paused', False)
+            if type(self.codearts_paused) is not bool:
+                raise ValueError('invalid CodeArts protection state')
             # 未暂停时 `reason` 本来就该是空串：把它归一成 'state_unreadable' 会让
             # 页面显示「保护状态文件无法读取」，而文件其实好好的。只有真暂停时
             # 才需要一个可读原因。
@@ -98,10 +105,12 @@ class DispatchProtection:
         async with self.lock:
             self.active.pop(token, None)
 
-    async def before_send(self):
+    async def before_send(self, provider=None):
         """Count each local failover attempt and each plugin dispatch, not UI polling."""
         async with self.lock:
             self.check()
+            if provider == 'codearts' and self.codearts_paused:
+                raise ProtectionBlocked('codearts_paused', 403)
             now = time.monotonic()
             while self.starts and self.starts[0] <= now - 60:
                 self.starts.popleft()
@@ -116,7 +125,7 @@ class DispatchProtection:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             fd, temporary = tempfile.mkstemp(prefix='.protection-', suffix='.tmp', dir=self.path.parent)
             with os.fdopen(fd, 'w', encoding='utf-8') as stream:
-                json.dump({'paused': self.paused, 'reason': self.reason,
+                json.dump({'paused': self.paused, 'codearts_paused': self.codearts_paused, 'reason': self.reason,
                            'occurred_at': self.occurred_at, 'http_status': self.http_status}, stream)
                 stream.flush()
                 os.fsync(stream.fileno())
@@ -150,6 +159,8 @@ class DispatchProtection:
             self.occurred_at = time.time()
             self.failures.clear()
             self.network_failures.clear()
+            self.codearts_paused = False
+            self.codearts_failures.clear()
             self.last_issue_at = 0
             self._save()
             if not self.persisted:
@@ -157,6 +168,17 @@ class DispatchProtection:
                 raise ProtectionBlocked()
 
     async def observe_failure(self, reason):
+        if reason == 'codearts_http_403':
+            async with self.lock:
+                now = time.monotonic()
+                while self.codearts_failures and self.codearts_failures[0] <= now - 60:
+                    self.codearts_failures.popleft()
+                self.codearts_failures.append(now)
+                self.last_issue_at = time.time()
+                if not self.codearts_paused and len(self.codearts_failures) >= 3:
+                    self.codearts_paused = True
+                    self._save()
+            return
         if is_transient_failure(reason):
             async with self.lock:
                 self.network_failures.append(time.monotonic())
@@ -179,8 +201,18 @@ class DispatchProtection:
         # Native drivers namespace HTTP failures; keep the same stop policy.
         if reason.startswith('antigravity_http_'):
             reason = reason.removeprefix('antigravity_')
-        if reason in ('http_401', 'http_403', 'account_restricted'):
-            await self.pause('upstream_rejected', int(reason[5:]) if reason.startswith('http_') else None)
+        if reason in ('account_restricted', 'http_401'):
+            await self.pause('upstream_rejected', 401 if reason == 'http_401' else 403)
+        elif reason == 'http_403':
+            async with self.lock:
+                now = time.monotonic()
+                while self.failures and self.failures[0] <= now - 60:
+                    self.failures.popleft()
+                self.failures.append(now)
+                self.last_issue_at = time.time()
+                stop = len(self.failures) >= 3
+            if stop:
+                await self.pause('upstream_rejected', 403)
         elif reason in ('http_429',):
             await self.pause('rate_limited', 429)
         elif reason == 'channel_11128':
@@ -202,14 +234,17 @@ class DispatchProtection:
                 self.failures.popleft()
             while self.network_failures and self.network_failures[0] <= time.monotonic() - 60:
                 self.network_failures.popleft()
+            while self.codearts_failures and self.codearts_failures[0] <= time.monotonic() - 60:
+                self.codearts_failures.popleft()
             return {'paused': self.paused, 'reason': self.reason,
+                'codearts_paused': self.codearts_paused, 'recent_codearts_failure_count': len(self.codearts_failures),
                 'message': MESSAGES.get(self.reason, '模型调用保护已启用。'),
                 'occurred_at': self.occurred_at, 'http_status': self.http_status,
                 'active_requests': len(self.active), 'max_active_requests': self.concurrency,
                 'max_dispatch_per_minute': self.per_minute, 'persisted': self.persisted,
                 'recent_failure_count': len(self.failures),
                 'recent_network_failure_count': len(self.network_failures),
-                'last_issue_at': self.last_issue_at if self.failures or self.network_failures else 0,
+                'last_issue_at': self.last_issue_at if self.failures or self.network_failures or self.codearts_failures else 0,
                 'help': '暂停后请复制诊断信息，发给 AI 或维护者排查。请勿粘贴账号配置、Cookie 或令牌。'}
 
 
