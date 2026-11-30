@@ -1,5 +1,11 @@
 # 版本变更
 
+## v1.5.5 — 2026-11-30
+
+- 修复 CodeArts 的普通 HTTP 403 触发全局暂停的问题。60 秒内累计三次时只暂停 CodeArts，保护状态可在管理页检查和恢复。
+- JSON 与流式请求都返回固定的 CodeArts 拒绝提示。原始上游正文不进入这些错误响应。
+- 记录模型 ID 排查结果。实测旧 ID `deepseek-v4.1-flash` 被拒绝，渠道目录中的 `deepseek-v4.1-flash-1017` 返回 HTTP 200 并正常输出。[原因与恢复说明](gateway/docs/protection.md#恢复)
+
 ### 号池账号显示排查记录
 
 整理了 v1.2.2 至 v1.5.4 的相关修复，以及 2026-11-29 恢复六个本机账号的验证结果。[查看故障与恢复记录](docs/account-pool-incident-history.md)

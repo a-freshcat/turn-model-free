@@ -142,6 +142,69 @@ class ProtectionTests(unittest.IsolatedAsyncioTestCase):
 
 
 class ProtectionRoutingTests(unittest.IsolatedAsyncioTestCase):
+    async def test_codearts_403_reports_rejection_and_pauses_only_codearts(self):
+        from unittest.mock import patch
+
+        from account_manager import AccountManager
+        from config import Settings
+        from main import app
+
+        class SegmentedStream(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                yield b'data: {"choices":[],"error":{"status":403,'
+                yield b'"message":"private-fixture-value"}}\n\n'
+                yield b'data: [DONE]\n\n'
+
+        calls = []
+
+        async def chat(body, *, stream):
+            model = body['model']
+            calls.append(model)
+            if model == 'buddy/fixture':
+                return httpx.Response(200, json={'choices': [{'message': {'content': 'fixture'}}]})
+            if stream:
+                return httpx.Response(200, stream=SegmentedStream(),
+                                      headers={'Content-Type': 'text/event-stream'})
+            return httpx.Response(403, json={'error': {'message': 'private-fixture-value'}})
+
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'protection.json'
+            guard = DispatchProtection(path)
+            pool = AccountManager(Settings(accounts=[]))
+            web = SimpleNamespace(pool=pool, protection=guard, plugin=SimpleNamespace(chat=chat))
+            with patch.dict(app.state._state, pool=pool, web=web, api_key=b'fixture-key'):
+                async with httpx.AsyncClient(base_url='http://test', transport=httpx.ASGITransport(app=app),
+                        headers={'Authorization': 'Bearer fixture-key'}) as client:
+                    async def send(model='codearts/fixture', stream=False):
+                        return await client.post('/v1/chat/completions', json={'model': model, 'stream': stream,
+                            'messages': [{'role': 'user', 'content': 'fixture'}]})
+
+                    first = await send()
+                    self.assertEqual(first.status_code, 403)
+                    self.assertEqual(first.json()['error']['code'], 'upstream_forbidden')
+                    self.assertNotIn('private-fixture-value', first.text)
+                    self.assertFalse(guard.codearts_paused)
+                    self.assertFalse(guard.paused)
+
+                    streamed = await send(stream=True)
+                    self.assertEqual(streamed.status_code, 200)
+                    event = json.loads(streamed.content.splitlines()[0].removeprefix(b'data: '))
+                    self.assertEqual(event['error']['status'], 403)
+                    self.assertEqual(event['error']['code'], 'upstream_forbidden')
+                    self.assertNotIn('private-fixture-value', streamed.text)
+                    self.assertFalse(guard.codearts_paused)
+
+                    await send()
+                    self.assertTrue(guard.codearts_paused)
+                    self.assertFalse(guard.paused)
+                    blocked = await send()
+                    self.assertEqual(blocked.json()['error']['code'], 'codearts_paused')
+                    self.assertEqual((await send('buddy/fixture')).status_code, 200)
+                    self.assertEqual(calls, ['codearts/fixture'] * 3 + ['buddy/fixture'])
+                    self.assertTrue(DispatchProtection(path).codearts_paused)
+                    await guard.resume()
+                    self.assertFalse(DispatchProtection(path).codearts_paused)
+
     async def test_plugin_response_cleanup_is_shielded_during_pause(self):
         from plugin_gateway import _OwnedResponse
         closed=[]

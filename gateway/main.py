@@ -26,7 +26,7 @@ from account_manager import AccountManager, InvalidRequest, Lease, PoolUnavailab
 from config import load_settings
 from demo_upstream import transport_for
 from plugin_gateway import PluginGateway, PluginGatewayError
-from upstream_client import PreparedStream, UpstreamClient, encode_event
+from upstream_client import DONE, PreparedStream, UpstreamClient, encode_event
 from web_api import (CHANNELS, LOCAL_CHANNELS, WebManager, authorized as web_authorized,
                      failure as web_failure, router as web_router)
 from antigravity_auth import OAuthCallbackRedaction
@@ -591,13 +591,41 @@ async def _plugin_chat(body: ChatRequest, request: Request):
     """把 12 家的对话转发给插件网关，按客户端要求做流式或整体透传。"""
     gateway: PluginGateway = request.app.state.web.plugin
     guard = request.app.state.web.protection
-    await guard.before_send()
+    provider = PluginGateway.provider_of(body.model)
+    stream = body.stream is True
+    sse_headers = {"Cache-Control": "no-store", "X-Accel-Buffering": "no"}
+
+    def codearts_error(message, code):
+        content = error_body(message, code, "permission_error")
+        content['error']['status'] = 403
+        return content
+
+    rejection = codearts_error('CodeArts 上游拒绝了此请求。', 'upstream_forbidden')
+    try:
+        await guard.before_send(provider)
+    except ProtectionBlocked as exc:
+        if exc.code != 'codearts_paused':
+            raise
+        paused = codearts_error(exc.message, exc.code)
+        if stream:
+            return Response(encode_event(paused) + DONE, media_type="text/event-stream", headers=sse_headers)
+        return JSONResponse(paused, status_code=403)
     payload = body.model_dump(mode="json", exclude_none=True)
     try:
         upstream = await gateway.chat(payload, stream=body.stream is True)
     except PluginGatewayError as exc:
         await guard.observe_failure('plugin_transport')
         return error_response(503, str(exc), "plugin_gateway_unavailable", "api_error")
+    if provider == 'codearts' and upstream.status_code == 403:
+        try:
+            detail = await upstream.aread()
+        finally:
+            await upstream.aclose()
+        await observe_error_value(guard, detail, provider=provider, http_status=403)
+        guard.check()
+        if stream:
+            return Response(encode_event(rejection) + DONE, media_type="text/event-stream", headers=sse_headers)
+        return JSONResponse(rejection, status_code=403)
     if upstream.status_code != 200:
         try:
             await guard.observe_failure(f'http_{upstream.status_code}')
@@ -610,20 +638,29 @@ async def _plugin_chat(body: ChatRequest, request: Request):
     if body.stream is not True:
         try:
             content = await upstream.aread()
-            await observe_error_value(guard, content)
+            reason = await observe_error_value(guard, content, provider=provider)
             guard.check()
+            if reason == 'codearts_http_403':
+                return JSONResponse(rejection, status_code=403)
         finally:
             await upstream.aclose()
         return Response(content=content, status_code=200,
                         media_type=upstream.headers.get("content-type", "application/json"))
 
     async def frames():
-        observer = SSEProtectionObserver(guard)
+        observer = SSEProtectionObserver(guard, provider)
         try:
             async for chunk in upstream.aiter_bytes():
-                await observer.feed(chunk)
+                completed, denied = await observer.feed(chunk)
                 guard.check()
-                yield chunk
+                if provider != 'codearts':
+                    yield chunk
+                    continue
+                for frame in completed:
+                    yield frame
+                if denied:
+                    yield encode_event(rejection) + DONE
+                    return
         except ProtectionBlocked:
             yield encode_event(error_body('模型调用已暂停，请在管理页复制诊断信息交给 AI 排查。',
                                           'dispatch_paused'))
@@ -635,5 +672,4 @@ async def _plugin_chat(body: ChatRequest, request: Request):
             await upstream.aclose()
 
     return StreamingResponse(frames(), media_type="text/event-stream",
-                             headers={"Cache-Control": "no-store",
-                                      "X-Accel-Buffering": "no"})
+                             headers=sse_headers)

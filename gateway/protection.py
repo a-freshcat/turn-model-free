@@ -34,6 +34,8 @@ class ProtectionBlocked(Exception):
         self.code, self.status, self.retry_after = code, status, retry_after
         self.message = ('本机调用频率或并发已达上限，请稍后再试。' if status == 429
                         else '模型调用已暂停。请在管理页复制诊断信息，发给 AI 或维护者排查后再恢复。')
+        if code == 'codearts_paused':
+            self.message = 'CodeArts 连续被上游拒绝，已暂停该渠道。请在管理页核对后恢复。'
         super().__init__(self.message)
 
     def response(self):
@@ -58,6 +60,8 @@ class DispatchProtection:
         self.active = {}
         self.starts, self.failures = deque(), deque()
         self.network_failures = deque()
+        self.codearts_failures = deque()
+        self.codearts_paused = False
         self.last_issue_at = 0
         self.paused, self.reason, self.occurred_at, self.http_status = False, '', 0, None
         self.persisted = True
@@ -66,6 +70,10 @@ class DispatchProtection:
             if not isinstance(state, dict) or type(state.get('paused')) is not bool:
                 raise ValueError('invalid state')
             self.paused = state['paused']
+            codearts_paused = state.get('codearts_paused', False)
+            if type(codearts_paused) is not bool:
+                raise ValueError('invalid CodeArts protection state')
+            self.codearts_paused = codearts_paused
             # 未暂停时 `reason` 本来就该是空串：把它归一成 'state_unreadable' 会让
             # 页面显示「保护状态文件无法读取」，而文件其实好好的。只有真暂停时
             # 才需要一个可读原因。
@@ -98,10 +106,12 @@ class DispatchProtection:
         async with self.lock:
             self.active.pop(token, None)
 
-    async def before_send(self):
+    async def before_send(self, provider=None):
         """Count each local failover attempt and each plugin dispatch, not UI polling."""
         async with self.lock:
             self.check()
+            if provider == 'codearts' and self.codearts_paused:
+                raise ProtectionBlocked('codearts_paused', 403)
             now = time.monotonic()
             while self.starts and self.starts[0] <= now - 60:
                 self.starts.popleft()
@@ -116,7 +126,7 @@ class DispatchProtection:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             fd, temporary = tempfile.mkstemp(prefix='.protection-', suffix='.tmp', dir=self.path.parent)
             with os.fdopen(fd, 'w', encoding='utf-8') as stream:
-                json.dump({'paused': self.paused, 'reason': self.reason,
+                json.dump({'paused': self.paused, 'codearts_paused': self.codearts_paused, 'reason': self.reason,
                            'occurred_at': self.occurred_at, 'http_status': self.http_status}, stream)
                 stream.flush()
                 os.fsync(stream.fileno())
@@ -150,6 +160,8 @@ class DispatchProtection:
             self.occurred_at = time.time()
             self.failures.clear()
             self.network_failures.clear()
+            self.codearts_failures.clear()
+            self.codearts_paused = False
             self.last_issue_at = 0
             self._save()
             if not self.persisted:
@@ -157,6 +169,17 @@ class DispatchProtection:
                 raise ProtectionBlocked()
 
     async def observe_failure(self, reason):
+        if reason == 'codearts_http_403':
+            async with self.lock:
+                now = time.monotonic()
+                while self.codearts_failures and self.codearts_failures[0] <= now - 60:
+                    self.codearts_failures.popleft()
+                self.codearts_failures.append(now)
+                self.last_issue_at = time.time()
+                if not self.codearts_paused and len(self.codearts_failures) >= 3:
+                    self.codearts_paused = True
+                    self._save()
+            return
         if is_transient_failure(reason):
             async with self.lock:
                 self.network_failures.append(time.monotonic())
@@ -202,14 +225,17 @@ class DispatchProtection:
                 self.failures.popleft()
             while self.network_failures and self.network_failures[0] <= time.monotonic() - 60:
                 self.network_failures.popleft()
+            while self.codearts_failures and self.codearts_failures[0] <= time.monotonic() - 60:
+                self.codearts_failures.popleft()
             return {'paused': self.paused, 'reason': self.reason,
+                'codearts_paused': self.codearts_paused, 'recent_codearts_failure_count': len(self.codearts_failures),
                 'message': MESSAGES.get(self.reason, '模型调用保护已启用。'),
                 'occurred_at': self.occurred_at, 'http_status': self.http_status,
                 'active_requests': len(self.active), 'max_active_requests': self.concurrency,
                 'max_dispatch_per_minute': self.per_minute, 'persisted': self.persisted,
                 'recent_failure_count': len(self.failures),
                 'recent_network_failure_count': len(self.network_failures),
-                'last_issue_at': self.last_issue_at if self.failures or self.network_failures else 0,
+                'last_issue_at': self.last_issue_at if self.failures or self.network_failures or self.codearts_failures else 0,
                 'help': '暂停后请复制诊断信息，发给 AI 或维护者排查。请勿粘贴账号配置、Cookie 或令牌。'}
 
 
@@ -270,45 +296,62 @@ class ProtectionMiddleware:
                 await guard.release(token)
 
 
-async def observe_error_value(guard, raw):
-    """Inspect explicit error objects only. A model mentioning a code is not an error."""
+async def observe_error_value(guard, raw, *, provider=None, http_status=200):
+    """Observe structured failures; return the category used by the gateway."""
     try:
         value = json.loads(raw)
     except (ValueError, UnicodeError, RecursionError):
-        return
-    if not isinstance(value, dict) or 'choices' in value:
-        return
-    error = value.get('error')
+        value = None
+    if isinstance(value, dict) and 'choices' in value and provider != 'codearts':
+        return None
+    error = value.get('error') if isinstance(value, dict) else None
+    has_error = isinstance(error, dict)
     if not isinstance(error, dict):
-        if value.get('code') not in (11128, '11128', 11140, '11140', 401, 403, 429):
-            return
-        error = value
+        if isinstance(value, dict) and 'choices' not in value and value.get('code') in (
+                11128, '11128', 11140, '11140', 401, 403, 429):
+            error = value
+        else:
+            error = {}
     code = error.get('code')
     if type(code) not in (str, int):
         code = None
-    reason = {11128:'channel_11128', '11128':'channel_11128',
-              11140:'account_restricted', '11140':'account_restricted',
-              401:'http_401',403:'http_403',429:'http_429',
-              '401':'http_401','403':'http_403','429':'http_429'}.get(code, 'upstream_error')
-    await guard.observe_failure(reason)
+    reason = {11128: 'channel_11128', '11128': 'channel_11128',
+              11140: 'account_restricted', '11140': 'account_restricted',
+              401: 'http_401', 403: 'http_403', 429: 'http_429',
+              '401': 'http_401', '403': 'http_403', '429': 'http_429'}.get(code)
+    if provider == 'codearts' and reason not in ('channel_11128', 'account_restricted'):
+        message = error.get('message')
+        if (http_status == 403 or reason == 'http_403' or error.get('status') in (403, '403')
+                or (isinstance(message, str) and re.match(r'^codearts: model request failed with HTTP 403(?:\s|$)', message))):
+            reason = 'codearts_http_403'
+    if reason or (has_error and 'choices' not in value):
+        await guard.observe_failure(reason or 'upstream_error')
+    return reason
 
 
 class SSEProtectionObserver:
-    def __init__(self, guard):
+    def __init__(self, guard, provider=None):
         self.guard, self.pending = guard, bytearray()
+        self.provider = provider
 
     async def feed(self, chunk):
         self.pending.extend(chunk)
+        frames = []
         while True:
             boundary = re.search(rb'\r\n\r\n|\n\n|\r\r', self.pending)
             if boundary is None:
                 if len(self.pending) > 1024 * 1024:
                     self.pending.clear()
                     await self.guard.pause('repeated_failures')
-                return
+                return frames, False
             event = bytes(self.pending[:boundary.start()])
+            frame = bytes(self.pending[:boundary.end()])
             del self.pending[:boundary.end()]
             data = b'\n'.join(line[5:].lstrip(b' ') for line in event.splitlines()
                               if line.startswith(b'data:'))
             if data and data != b'[DONE]':
-                await observe_error_value(self.guard, data)
+                reason = await observe_error_value(self.guard, data, provider=self.provider)
+                if reason == 'codearts_http_403':
+                    return frames, True
+            if self.provider == 'codearts':
+                frames.append(frame)
