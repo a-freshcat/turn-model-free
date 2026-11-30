@@ -36,6 +36,8 @@ class ProtectionBlocked(Exception):
                         else '模型调用已暂停。请在管理页复制诊断信息，发给 AI 或维护者排查后再恢复。')
         if code == 'codearts_paused':
             self.message = 'CodeArts 连续被上游拒绝，已暂停该渠道。请在管理页核对后恢复。'
+        if code == "gateway_updating":
+            self.message = "桌面端正在升级重启，请稍后重试。"
         super().__init__(self.message)
 
     def response(self):
@@ -58,6 +60,7 @@ class DispatchProtection:
         self.per_minute = per_minute or _limit('GATEWAY_MAX_DISPATCH_PER_MINUTE', 60, 600)
         self.lock = anyio.Lock()
         self.active = {}
+        self.restarting = False
         self.starts, self.failures = deque(), deque()
         self.network_failures = deque()
         self.codearts_failures = deque()
@@ -90,8 +93,17 @@ class DispatchProtection:
             self.persisted = False
 
     def check(self):
+        if self.restarting:
+            raise ProtectionBlocked('gateway_updating')
         if self.paused:
             raise ProtectionBlocked()
+
+    async def begin_restart(self):
+        async with self.lock:
+            if self.active or self.restarting:
+                return False
+            self.restarting = True
+            return True
 
     async def admit(self):
         async with self.lock:

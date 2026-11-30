@@ -1,24 +1,29 @@
 """Original channel-page RPC adapter. No credentials are returned to the UI."""
 
 import copy
+import hashlib
 import hmac
 import json
 import math
 import os
 import re
 import secrets
+import shutil
 import tempfile
 import time
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 from typing import Any
+from zipfile import BadZipFile
 
 import anyio
+import httpx
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 from fastapi.responses import HTMLResponse
 from html import escape
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from starlette.background import BackgroundTask
 
 from account_manager import AccountManager, PoolUnavailable, UpstreamFailure, _State
 from bridge_client import BridgeError, PackBridge
@@ -26,6 +31,7 @@ from config import Settings
 from antigravity_auth import AntigravityAuth, OAuthFailure, model_pool
 from plugin_gateway import PluginGateway, PluginGatewayError
 from protection import DispatchProtection, ProtectionBlocked
+import desktop_update
 
 router = APIRouter()
 # 已接入的渠道。`trae`（字节）与 `loomy`（讯飞）已下线：插件包里仍认得这两个
@@ -43,6 +49,170 @@ RETIRED_CHANNELS = ("trae", "loomy")
 LOCAL_CHANNELS = frozenset({"antigravity", "gemini_api"})
 COOKIE = "gateway_ui_session"
 TTL = 8 * 3600
+RELEASE_PAGE = "https://github.com/a-freshcat/turn-model-free/releases"
+LATEST_RELEASE_API = "https://api.github.com/repos/a-freshcat/turn-model-free/releases/latest"
+
+
+def release_version(value: Any) -> tuple[int, int, int] | None:
+    if not isinstance(value, str):
+        return None
+    match = re.fullmatch(r"v?([0-9]{1,9})\.([0-9]{1,9})\.([0-9]{1,9})", value)
+    if not match:
+        return None
+    major, minor, patch = map(int, match.groups())
+    return major, minor, patch
+
+
+def installed_version() -> tuple[int, int, int] | None:
+    root = Path(__file__).resolve().parent
+    try:
+        manifest = json.loads((root.parent / "package.json").read_text(encoding="utf-8"))
+        if isinstance(manifest, dict) and manifest.get("name") == "turn-model-free":
+            return release_version(manifest.get("version"))
+    except (OSError, ValueError):
+        pass
+    try:
+        return release_version((root / "VERSION").read_text(encoding="utf-8").strip())
+    except (OSError, UnicodeError):
+        return None
+
+
+async def latest_release(client):
+    result = await client.get(LATEST_RELEASE_API, headers={"Accept": "application/vnd.github+json"})
+    result.raise_for_status()
+    release = result.json()
+    tag = release.get("tag_name") if isinstance(release, dict) else None
+    version = release_version(tag)
+    if version is None or tag != "v" + ".".join(map(str, version)):
+        raise ValueError("Invalid release tag")
+    assets = release.get("assets")
+    return tag, version, {asset["name"]: asset for asset in (assets if isinstance(assets, list) else [])
+                          if isinstance(asset, dict) and isinstance(asset.get("name"), str)}
+
+
+def desktop_asset(tag, assets):
+    name = f"turn-model-free-desktop-{tag}.zip"
+    asset = assets.get(name, {})
+    size, digest = asset.get("size"), asset.get("digest")
+    if (type(size) is int and 0 < size <= desktop_update.MAX_ARCHIVE
+            and isinstance(digest, str) and re.fullmatch(r"sha256:[0-9a-fA-F]{64}", digest)):
+        return name, size, digest[7:].lower()
+    return None
+
+
+@asynccontextmanager
+async def release_download(client, url):
+    for _ in range(4):
+        async with client.stream("GET", url, follow_redirects=False) as response:
+            if not response.is_redirect:
+                response.raise_for_status()
+                yield response
+                return
+            target = response.next_request.url if response.next_request else None
+            if (target is None or target.scheme != "https" or target.host not in {
+                "github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com",
+            } or target.port not in (None, 443) or target.userinfo):
+                raise ValueError("Unexpected download redirect")
+            url = target
+    raise ValueError("Too many download redirects")
+
+
+def desktop_update_result():
+    if desktop_update.session is None:
+        return None
+    path = Path(__file__).resolve().parent / desktop_update.RESULT_FILE
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if (isinstance(value, dict) and value.get("status") in
+            ("success", "failed", "rolled_back", "repair_required") and release_version(value.get("version"))):
+        return {"status": value["status"], "version": value["version"]}
+    return None
+
+
+@router.post("/ui/update-check")
+async def update_check(request: Request):
+    if not authorized(request):
+        return guard_rejection(request)
+    try:
+        async with httpx.AsyncClient(timeout=6) as client:
+            tag, latest, assets = await latest_release(client)
+    except (httpx.HTTPError, ValueError):
+        return failure("暂时无法检查更新，请稍后重试。", 502)
+    current = installed_version()
+    return JSONResponse({
+        "current_version": ".".join(map(str, current)) if current is not None else None,
+        "latest_version": ".".join(map(str, latest)),
+        "update_available": latest > current if current is not None else None,
+        "release_url": f"{RELEASE_PAGE}/tag/{tag}",
+        "can_install": (desktop_update.session is not None and current is not None
+                        and latest > current and desktop_asset(tag, assets) is not None),
+    }, headers={"Cache-Control": "no-store"})
+
+
+class DesktopUpdateInput(BaseModel):
+    version: str = Field(max_length=30)
+
+
+@router.post("/ui/update-apply")
+async def update_apply(body: DesktopUpdateInput, request: Request):
+    if not authorized(request) or not same_origin(request):
+        return guard_rejection(request)
+    session = desktop_update.session
+    if session is None:
+        return failure("请在 Windows 桌面端升级。", 409)
+    if session.updating:
+        return failure("正在准备升级，请等待。", 409)
+    session.updating = True
+    root = Path(__file__).resolve().parent
+    stage = None
+    guard = request.app.state.web.protection
+    restarting = handed_off = False
+    try:
+        with anyio.fail_after(90):
+            async with httpx.AsyncClient(timeout=15) as client:
+                tag, latest, assets = await latest_release(client)
+                current = installed_version()
+                if tag != "v" + body.version or current is None or latest <= current:
+                    return failure("版本已变化，请重新检查更新。", 409)
+                asset = desktop_asset(tag, assets)
+                if asset is None:
+                    return failure("该版本没有可校验的桌面更新包。", 502)
+                name, size, expected = asset
+                stage = Path(tempfile.mkdtemp(prefix=".gateway-update-", dir=root))
+                digest = hashlib.sha256()
+                received = 0
+                url = f"{RELEASE_PAGE}/download/{tag}/{name}"
+                async with release_download(client, url) as response:
+                    async with await anyio.open_file(stage / name, "xb") as output:
+                        async for chunk in response.aiter_bytes(64 * 1024):
+                            received += len(chunk)
+                            if received > size:
+                                raise ValueError("Release size mismatch")
+                            digest.update(chunk)
+                            await output.write(chunk)
+                if received != size or digest.hexdigest() != expected:
+                    raise ValueError("Release integrity check failed")
+            destination, files = await anyio.to_thread.run_sync(
+                desktop_update.stage_install, stage, name, root, body.version)
+        restarting = await guard.begin_restart()
+        if not restarting:
+            return failure("还有模型请求在运行，结束后再升级。", 409)
+        session.handoff(stage, root, destination, files, body.version)
+        handed_off = True
+        return JSONResponse({"ok": True}, background=BackgroundTask(session.window.destroy))
+    except (httpx.HTTPError, TimeoutError, OSError, ValueError, BadZipFile, KeyError):
+        return failure("下载、校验或准备更新失败，当前版本仍可使用。", 502)
+    finally:
+        if not handed_off:
+            if restarting:
+                guard.restarting = False
+            session.updating = False
+            if stage is not None:
+                shutil.rmtree(stage, ignore_errors=True)
+
+
 
 
 async def available_models(pool, plugin, *, refresh=False):
@@ -1237,6 +1407,7 @@ async def state(request: Request):
     raw_key = getattr(request.app.state, "api_key", b"")
     api_key = raw_key.decode("ascii", errors="ignore") if isinstance(raw_key, bytes) else str(raw_key)
     return JSONResponse({"ok": True, "demo": manager.demo, "persisted": not manager.demo,
+                         "desktop_update_result": desktop_update_result(),
                          "api_base": str(request.base_url).rstrip("/") + "/v1",
                          "api_key": api_key,
                          "accounts": snapshot,

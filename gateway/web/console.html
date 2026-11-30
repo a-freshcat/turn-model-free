@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>turn-model-free · 号池控制台</title>
-<link rel="stylesheet" href="/assets/console.css?v=1.4.2">
+<link rel="stylesheet" href="/assets/console.css?v=desktop-update-1">
 </head>
 <body data-theme="paper">
 
@@ -49,7 +49,7 @@
 
 <div class="win">
 
-  <!-- 集成标题栏 -->
+  <!-- 网关状态和版本检查 -->
   <div class="titlebar">
     <div class="brand">
       <span class="brand-mark">t</span>
@@ -58,10 +58,10 @@
     </div>
     <div class="titlebar-spacer"></div>
     <div class="tb-status" id="tb-status"><i class="dot"></i><span>正在连接…</span></div>
-    <div class="win-controls">
-      <button class="win-btn" id="win-min" title="最小化">—</button>
-      <button class="win-btn" id="win-max" title="最大化">□</button>
-      <button class="win-btn close" id="win-close" title="关闭">✕</button>
+    <div class="update-actions">
+      <span id="update-status" role="status"></span>
+      <button class="btn slim primary" id="update-apply" type="button" hidden>升级并重启</button>
+      <button class="btn slim" id="check-update" type="button">检查更新</button>
     </div>
   </div>
 
@@ -283,6 +283,6 @@
   </div>
 </div>
 
-<script type="module" src="/assets/console.mjs?v=1.5.5"></script>
+<script type="module" src="/assets/console.mjs?v=desktop-update-1"></script>
 </body>
 </html>

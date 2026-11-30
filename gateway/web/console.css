@@ -54,11 +54,13 @@ html, body {
 }
 
 /* ============ 桌面窗口外壳 ============ */
-.win { height: 100%; display: grid; grid-template-rows: 38px auto 1fr; overflow: hidden; }
+.win { height: 100%; display: grid; grid-template-rows: auto auto 1fr; overflow: hidden; }
 
 .titlebar {
   display: flex; align-items: center; gap: 10px;
-  padding: 0 6px 0 14px;
+  min-height: 38px;
+  padding: 5px 14px;
+  flex-wrap: wrap;
   background: var(--paper-deep);
   border-bottom: 1px solid var(--line);
   user-select: none;
@@ -85,14 +87,12 @@ html, body {
 .dot.paused { background: var(--amber); box-shadow: 0 0 0 2.5px var(--amber-wash); }
 .dot.err    { background: var(--cinnabar); box-shadow: 0 0 0 2.5px var(--cinnabar-wash); }
 
-.win-controls { display: flex; margin-left: 6px; }
-.win-btn {
-  width: 36px; height: 30px; border: 0; background: none;
-  color: var(--ink-2); display: grid; place-items: center;
-  font-size: 12px; cursor: pointer; border-radius: 5px;
-}
-.win-btn:hover { background: rgba(42,39,35,.06); }
-.win-btn.close:hover { background: var(--cinnabar); color: #fff; }
+.native-window .titlebar .brand { display: none; }
+.native-window .titlebar-spacer { order: 1; }
+.native-window .update-actions { order: 2; }
+.update-actions { display: flex; align-items: center; gap: 8px; font-size: 11.5px; }
+#update-status { color: var(--ink-2); }
+#update-apply[hidden] { display: none; }
 
 /* ============ KPI ============ */
 .kpi-strip {

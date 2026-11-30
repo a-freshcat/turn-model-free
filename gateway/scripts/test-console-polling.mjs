@@ -287,6 +287,9 @@ function fakeFetch(url, options = {}) {
   } else if (url.startsWith('/ui/protection')) {
     payload = { ok: true, paused: false, active_requests: 0, max_active_requests: 2, max_dispatch_per_minute: 20 }
   } else if (url.startsWith('/ui/session')) payload = { ok: true }
+  else if (url === '/ui/update-check') payload = {
+    current_version: '1.5.5', latest_version: '1.5.6', update_available: true, can_install: true,
+  }
   else if (url.startsWith('/ui/rpc')) payload = rpcPayload(body?.method, body?.payload)
   else payload = { ok: true }
   return Promise.resolve({
@@ -299,11 +302,13 @@ function fakeFetch(url, options = {}) {
 /* ---------------------------------------------------------------- 环境 */
 
 const hash = process.env.POLL_TEST_HASH || ''
-const location = { origin: 'http://127.0.0.1:8199', pathname: '/', search: '', hash }
+const desktop = process.env.POLL_TEST_DESKTOP === '1'
+const location = { origin: 'http://127.0.0.1:8199', pathname: '/', search: desktop ? '?desktop=1' : '', hash }
+const bodyClasses = new Set()
 const documentStub = {
   title: '',
   hidden: false,
-  body: { dataset: {} },
+  body: { dataset: {}, classList: bodyClasses },
   getElementById: elementFor,
   querySelector: elementFor,
   querySelectorAll: () => [],
@@ -534,6 +539,18 @@ ok('STS5.1806 弹窗说明一次性续期令牌已作废需重新登录',
   /一次性续期令牌/.test(alerts.join(' ')) && /重新登录/.test(alerts.join(' ')), alerts.join(' | '))
 ok('刷新报错不再出现「刷新失败：刷新失败：」双重前缀',
   !/刷新失败[：:]\s*刷新失败/.test(alerts.join(' ')), alerts.join(' | '))
+
+ok('启动和轮询不会自动检查更新', !requests.some(item => item.url === '/ui/update-check'))
+await elementFor('check-update').listeners.click[0]()
+ok('手动检查显示正确版本', /v1\.5\.6.*v1\.5\.5/.test(elementFor('update-status').textContent))
+ok('只有桌面窗口显示原地升级入口', elementFor('update-apply').hidden === !desktop)
+if (desktop) {
+  ok('桌面窗口隐藏重复标题区', bodyClasses.has('native-window'))
+  await elementFor('update-apply').listeners.click[0]()
+  ok('升级按钮调用本机接口并提示重启', requests.some(
+    item => item.url === '/ui/update-apply' && item.method === 'POST')
+    && /即将重启/.test(elementFor('update-status').textContent))
+}
 
 console.log('')
 if (failures.length) {

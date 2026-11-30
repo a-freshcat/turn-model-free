@@ -77,7 +77,9 @@ class PackBridge:
         self._electron: str | None = None
         self.script = script or ROOT / "scripts" / "pack_bridge.mjs"
         self.loader = ROOT / "scripts" / "pack_register.mjs"
-        self.pack_home = pack_home or os.environ.get("DSH_PACK_HOME") or str(self.DEFAULT_PACK_HOME)
+        bundled = ROOT / "vendor" / "channel-pack" / "pack.js"
+        default_pack_home = ROOT if bundled.is_file() else self.DEFAULT_PACK_HOME
+        self.pack_home = pack_home or os.environ.get("DSH_PACK_HOME") or str(default_pack_home)
         self.dsh_modules = dsh_modules or os.environ.get("DSH_NODE_MODULES") or ""
         # 部分厂商（MiniMax、Cline）从当前网络直连会握手超时。pack.js 自己会读
         # HTTPS_PROXY/HTTP_PROXY，也会回落到 Windows 系统代理；这里把账号级代理

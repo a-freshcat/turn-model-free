@@ -15,6 +15,7 @@ from account_manager import AccountManager
 from config import Settings
 from demo_upstream import transport_for
 from main import app
+from protection import DispatchProtection
 from upstream_client import UpstreamClient
 from web_api import WebManager
 from test_gateway import completion
@@ -53,6 +54,69 @@ class WebUITests(unittest.IsolatedAsyncioTestCase):
     async def rpc(self, method, payload):
         return await self.client.post("/ui/rpc", json={"method": method, "payload": payload},
                                        headers={"Origin": "http://gateway"})
+
+    async def test_manual_update_check_enables_install_for_new_stable_release(self):
+        route = "/ui/update-check"
+        self.assertEqual((await self.client.post(route)).status_code, 401)
+        await self.login()
+        origin = {"Origin": "http://gateway"}
+        self.assertFalse((await self.client.post(route, headers={"Origin": "http://other"})).is_success)
+
+        def release(request):
+            self.assertEqual(str(request.url), "https://api.github.com/repos/a-freshcat/turn-model-free/releases/latest")
+            self.assertNotIn("authorization", request.headers)
+            return httpx.Response(200, json={"tag_name": "v1.10.0", "assets": [
+                {"name": "turn-model-free-desktop-v1.10.0.zip", "size": 1024, "digest": "sha256:" + "a" * 64},
+            ]})
+
+        upstream = httpx.AsyncClient(transport=httpx.MockTransport(release))
+        with patch("web_api.installed_version", return_value=(1, 9, 0)), \
+                patch("web_api.desktop_update.session", object()), \
+                patch("web_api.httpx.AsyncClient", return_value=upstream):
+            response = await self.client.post(route, headers=origin)
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.json()["update_available"])
+        self.assertTrue(response.json()["can_install"])
+
+    async def test_desktop_update_verifies_archive_before_closing_the_window(self):
+        import hashlib
+        import io
+        import zipfile
+        from unittest.mock import Mock
+
+        await self.login()
+        fixture = io.BytesIO()
+        with zipfile.ZipFile(fixture, "w") as archive:
+            prefix = "turn-model-free-desktop-v1.10.0/"
+            archive.writestr(prefix + "package.json", '{"name":"turn-model-free","version":"1.10.0"}')
+            for name in ("launch_desktop.py", "main.py", "web/console.html"):
+                archive.writestr(prefix + "gateway/" + name, "fixture")
+        body = fixture.getvalue()
+        asset = {"name": prefix[:-1] + ".zip", "size": len(body), "digest": "sha256:" + "0" * 64}
+
+        def release(request):
+            self.assertNotIn("authorization", request.headers)
+            if request.url.host == "api.github.com":
+                return httpx.Response(200, json={"tag_name": "v1.10.0", "assets": [asset]})
+            if request.url.host == "github.com":
+                return httpx.Response(302, headers={"Location": "https://release-assets.githubusercontent.com/fixture"})
+            self.assertEqual(request.url.host, "release-assets.githubusercontent.com")
+            return httpx.Response(200, content=body)
+
+        session = Mock(updating=False)
+        self.web.protection = DispatchProtection(Path(self.temp.name) / "protection.json")
+        with patch("web_api.installed_version", return_value=(1, 9, 0)), \
+                patch("web_api.__file__", str(Path(self.temp.name) / "web_api.py")), \
+                patch("web_api.desktop_update.session", session):
+            for digest, status in (("0" * 64, 502), (hashlib.sha256(body).hexdigest(), 200)):
+                asset["digest"] = "sha256:" + digest
+                upstream = httpx.AsyncClient(transport=httpx.MockTransport(release))
+                with patch("web_api.httpx.AsyncClient", return_value=upstream):
+                    response = await self.client.post("/ui/update-apply", json={"version": "1.10.0"},
+                                                      headers={"Origin": "http://gateway"})
+                self.assertEqual(response.status_code, status, response.text)
+                self.assertEqual(session.handoff.call_count, int(status == 200))
+                self.assertEqual(session.window.destroy.call_count, int(status == 200))
 
     async def test_root_is_own_console_and_assets_are_local(self):
         response = await self.client.get("/")

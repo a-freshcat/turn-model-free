@@ -49,6 +49,8 @@ const CHANNELS = {
 const RETIRED_CHANNELS = new Set(['trae', 'loomy'])
 
 const $ = id => document.getElementById(id)
+const nativeWindow = new URLSearchParams(location.search).get('desktop') === '1'
+if (nativeWindow) document.body.classList.add('native-window')
 
 /* ---------------------------------------------------------------- 主题 */
 const themeBtn = $('theme-toggle')
@@ -1155,6 +1157,17 @@ async function loadInner({ cold, credits }) {
       api('/ui/protection').catch(() => null),
     ])
 
+    const updateResult = stateReply?.desktop_update_result
+    if (nativeWindow && updateResult && !updateStatus.textContent) {
+      const messages = {
+        success: `已升级至 v${updateResult.version}`,
+        rolled_back: '上次升级失败，已恢复原版本',
+        failed: '上次升级未完成',
+        repair_required: '上次升级未能恢复，请查看本机升级备份',
+      }
+      updateStatus.textContent = messages[updateResult.status] || ''
+    }
+
     const stateById = new Map()
     if (stateReply && Array.isArray(stateReply.accounts)) {
       for (const row of stateReply.accounts) stateById.set(row.id, row)
@@ -1614,21 +1627,56 @@ $('open-docs').addEventListener('click', () => {
   window.open('/docs', '_blank', 'noopener')
 })
 
-/* 桌面端窗口控制：pywebview 暴露 window.pywebview.api 时才生效 */
-const shell = window.pywebview?.api
-for (const [id, action] of [
-  ['win-min', 'minimize'],
-  ['win-max', 'toggle_fullscreen'],
-  ['win-close', 'destroy'],
-]) {
-  $(id).addEventListener('click', () => {
-    try {
-      shell?.[action]?.()
-    } catch {
-      /* 浏览器里打开时没有窗口可控制，忽略 */
+const updateButton = $('check-update')
+const updateStatus = $('update-status')
+const applyUpdate = $('update-apply')
+let pendingVersion = null
+updateButton.addEventListener('click', async () => {
+  updateButton.disabled = true
+  updateStatus.textContent = '正在检查…'
+  applyUpdate.hidden = true
+  pendingVersion = null
+  try {
+    const result = await api('/ui/update-check', { method: 'POST' })
+    if (result.update_available === false) {
+      updateStatus.textContent = `已是最新版（v${result.current_version}）`
+      return
     }
-  })
-}
+    updateStatus.textContent = result.update_available
+      ? `发现 v${result.latest_version}（当前 v${result.current_version}）`
+      : `当前版本未知，最新发布为 v${result.latest_version}`
+    if (nativeWindow && result.can_install) {
+      pendingVersion = result.latest_version
+      applyUpdate.hidden = false
+    } else if (!nativeWindow && result.update_available) {
+      updateStatus.textContent += ' · 请在桌面端升级'
+    } else if (nativeWindow && result.update_available) {
+      updateStatus.textContent += ' · 暂无可校验的桌面更新包'
+    }
+  } catch (error) {
+    updateStatus.textContent = error.status === 401 ? '请先连接本机网关' : '检查更新失败，请重试'
+  } finally {
+    updateButton.disabled = false
+  }
+})
+
+applyUpdate.addEventListener('click', async () => {
+  if (!pendingVersion || !window.confirm(`升级到 v${pendingVersion} 并重启桌面端？`)) return
+  applyUpdate.disabled = true
+  updateButton.disabled = true
+  updateStatus.textContent = '正在下载并校验更新…'
+  try {
+    await api('/ui/update-apply', {
+      method: 'POST',
+      body: JSON.stringify({ version: pendingVersion }),
+    })
+    updateStatus.textContent = '正在安装，桌面端即将重启…'
+  } catch (error) {
+    updateStatus.textContent = error.message
+    applyUpdate.disabled = false
+    updateButton.disabled = false
+  }
+})
 
 /* ---------------------------------------------------------------- 启动 */
 // 桌面端带一次性令牌打开时先换会话：省掉一次必然 401 的读盘，

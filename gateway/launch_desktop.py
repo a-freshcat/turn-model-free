@@ -213,17 +213,21 @@ def main():
             break
         time.sleep(0.1)
 
-    app_url = f"{base_url}/#bootstrap={bootstrap}"
+    app_url = f"{base_url}/?desktop=1#bootstrap={bootstrap}"
 
     # 创建原生桌面应用窗口
     window = webview.create_window(
-        title="白嫖模型接入 - 桌面控制台",
+        title="turn-model-free · 桌面控制台",
         url=app_url,
         width=1380,
         height=860,
         min_size=(960, 600),
         text_select=True,
     )
+
+    if sys.platform == "win32":
+        import desktop_update
+        desktop_update.session = desktop_update.DesktopSession(window, args.port)
 
     def on_closed():
         server_thread.stop()
