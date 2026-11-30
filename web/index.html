@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>白嫖模型接入 · 本机号池</title>
+  <link rel="stylesheet" href="/assets/vendor/turn-model-free/dist/demo.css">
+  <link rel="stylesheet" href="/assets/app.css?v=1.2.13">
+  <link rel="stylesheet" href="/assets/quota.css?v=20261105-ui8">
+</head>
+<body>
+  <div class="demo-shell" id="dashboard-shell">
+    <header class="demo-head">
+      <div class="demo-head-title">
+        <h1>白嫖模型接入</h1>
+        <span class="demo-badge">plugin v2.5.4 · 本机统一 API</span>
+      </div>
+      <nav class="demo-head-nav" id="top-nav-tabs">
+        <button type="button" class="nav-tab active" id="tab-channels">渠道与账号管理</button>
+        <button type="button" class="nav-tab" id="tab-quota">配额看板 · 三个池</button>
+      </nav>
+      <p id="mode-note">正在连接本机号池…</p>
+    </header>
+    <section id="protection-panel" class="protection-panel" role="alert" aria-live="assertive" hidden></section>
+    <main>
+      <div id="page-root" class="ofm_root"></div>
+      <div id="quota-root" class="quota-shell ofm_root" hidden>
+        <header class="ofm_hero ofm_glass">
+          <div class="ofm_pagehead">
+            <div class="ofm_pagetitle">
+              <h1>配额看板 · 独立号池调度</h1>
+              <p class="ofm_pagesub">按账号分类展示平台类型、并发容量、实时调度开关与三个独立配额池当前用量。</p>
+            </div>
+            <div class="quota-actions">
+              <button class="ofm_btn" id="quota-back-to-channels" type="button">返回渠道</button>
+              <button class="ofm_btn primary" id="quota-refresh-btn" type="button">刷新配额</button>
+            </div>
+          </div>
+          <div class="quota-toolbar">
+            <div class="ofm_seg" role="group" aria-label="分组筛选" id="quota-group-tabs">
+              <button type="button" data-group="all" aria-pressed="true">全部账号池</button>
+              <button type="button" data-group="antigravity" aria-pressed="false">Gemini / Antigravity 自用池</button>
+              <button type="button" data-group="external" aria-pressed="false">其他独立渠道池</button>
+            </div>
+            <label for="quota-account">账号筛选
+              <select id="quota-account">
+                <option value="">全部账号</option>
+              </select>
+            </label>
+            <div class="quota-summary-pills" id="quota-summary"></div>
+            <span id="quota-updated" class="ofm_note">正在读取…</span>
+          </div>
+          <p class="ofm_note">每个 Antigravity 账号固定包含三个独立配额池（Argon、Claude/GPT、其他 Gemini/内部型号）；池内数值不一致时按最低剩余折算当前已使用比例，不跨池累加或平均。</p>
+        </header>
+        <p id="quota-error" class="ofm_balanceerror" role="alert"></p>
+        <div id="quota-accounts"></div>
+        <p id="quota-empty" class="ofm_note quota-empty-box" hidden>当前筛选下暂无账号。请返回渠道页添加或切换上方分组筛选。</p>
+      </div>
+    </main>
+    <aside class="demo-side">
+      <section class="control-card">
+        <h2>服务 / 语言 / 主题</h2>
+        <div id="controls">
+          <div class="gateway-summary" id="service-state">等待连接</div>
+          <label>API 地址 <span class="endpoint-line"><code id="api-base">—</code><button id="copy-api" type="button">复制</button></span></label>
+          <label>语言<select id="locale"><option value="zh">中文</option><option value="en">English</option></select></label>
+          <button type="button" id="theme">切换深色</button>
+          <button type="button" id="refresh">刷新号池状态</button>
+          <button type="button" id="quota-link" class="side-action-btn">配额看板 · 三个池</button>
+          <button type="button" id="reconnect">重新连接</button>
+        </div>
+      </section>
+      <section class="control-card">
+        <h2>RPC 调用（最新在上）</h2>
+        <div id="rpc-log" aria-live="polite"></div>
+      </section>
+      <section class="control-card">
+        <h2>说明</h2>
+        <p class="demo-note">渠道卡、图标、折叠列表和昼夜配色直接沿用本地 turn-model-free。账号与模型操作连接本机号池。</p>
+        <p class="demo-note gateway-note">Antigravity 使用 Google 浏览器授权，凭据保存在本机。其他渠道可导入已有兼容上游配置；签到等能力由实际驱动提供。</p>
+        <p class="demo-note gateway-note"><a href="/docs" target="_blank" rel="noopener">API 文档</a><span> · </span><a href="/healthz" target="_blank" rel="noopener">服务状态</a></p>
+      </section>
+    </aside>
+  </div>
+  <div id="auth-scrim" class="ofm_scrim" hidden>
+    <form id="auth-form" class="ofm_modal gateway-form">
+      <div class="ofm_modalhead">连接本机号池</div>
+      <p class="ofm_note">输入启动窗口显示的网关密钥。此密钥用于管理本机服务。</p>
+      <label class="guard-row">网关密钥<input id="gateway-key" type="password" autocomplete="off" required></label>
+      <p id="auth-error" class="ofm_balanceerror" role="alert"></p>
+      <div class="ofm_modalfoot"><button class="ofm_btn primary" type="submit">连接</button></div>
+    </form>
+  </div>
+  <main id="connect-shell" class="connect-shell" hidden>
+    <form id="import-form" class="ofm_hero ofm_glass gateway-form">
+      <div class="ofm_pagetitle"><h2>添加账号</h2><p id="import-note" class="ofm_pagesub">正在读取添加窗口…</p></div>
+      <label class="guard-row">账号 ID<input name="id" required pattern="[A-Za-z0-9_.-]{1,64}" maxlength="64" placeholder="account-01"></label>
+      <label class="guard-row">显示名称<input name="nickname" maxlength="64" placeholder="用于区分你的账号"></label>
+      <label class="guard-row" id="endpoint-field">完整 Chat Completions 地址<input name="endpoint" type="url" placeholder="https://provider.example/v1/chat/completions"></label>
+      <label class="guard-row">模型映射（对外名称 → 上游模型 ID）<textarea name="models" rows="4" required spellcheck="false">{"local-chat":"provider-model-id"}</textarea></label>
+      <div id="credential-fields">
+        <label class="guard-row">凭据类型<select name="credential_type"><option value="token_env">Token 环境变量</option><option value="token">Bearer Token</option><option value="cookie_env">Cookie 环境变量</option><option value="cookie">Cookie</option><option value="">无凭据</option></select></label>
+        <label class="guard-row gateway-note">凭据值 / 环境变量名<input name="credential" type="password" autocomplete="new-password"></label>
+      </div>
+      <label class="guard-row">单账号最大并发<input name="max_concurrency" type="number" min="1" max="32" value="3" required></label>
+      <p id="import-error" class="ofm_balanceerror" role="alert"></p>
+      <div class="guard-actions"><button class="ofm_btn primary" type="submit" id="import-submit">保存账号</button><button class="ofm_btn ghost" type="button" id="import-close">关闭窗口</button></div>
+    </form>
+  </main>
+  <script src="/assets/channel-runtime.js?v=20261105-cap2"></script>
+  <script type="module" src="/assets/app.mjs?v=20261106-ui2"></script>
+  <script type="module" src="/assets/protection.mjs?v=1.3.0"></script>
+</body>
+</html>

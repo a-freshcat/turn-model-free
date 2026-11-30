@@ -1,0 +1,22 @@
+.venv/
+.vendor/
+__pycache__/
+*.py[cod]
+accounts.json
+.env
+*.log
+.gateway-desktop.log.*
+.accounts-*.tmp
+.gateway-auth/
+.release/
+vendor/channel-pack/
+# 持久化的网关 API key（由 launch_web.py 生成，仅本机回环服务使用）
+.gateway-api-key
+# 手工改文件前的备份
+*.bak
+
+.gateway-images/
+
+# 429 被动捕获器产出的本机诊断证据（可能含上游结构化字段，不入库）
+.gateway-rate-limit.jsonl
+.gateway-rate-limit.jsonl.1
