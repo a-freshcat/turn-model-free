@@ -595,18 +595,28 @@ async def _plugin_chat(body: ChatRequest, request: Request):
     stream = body.stream is True
     sse_headers = {"Cache-Control": "no-store", "X-Accel-Buffering": "no"}
 
-    def codearts_error(message, code):
+    def channel_error(message, code, status=403):
         content = error_body(message, code, "permission_error")
-        content['error']['status'] = 403
+        content['error']['status'] = status
         return content
 
-    rejection = codearts_error('CodeArts 上游拒绝了此请求。', 'upstream_forbidden')
+    def rejection(status=403):
+        if provider == 'buddy':
+            return channel_error('Buddy 上游拒绝了调用渠道。', 'upstream_channel_rejected', status)
+        return channel_error('CodeArts 上游拒绝了此请求。', 'upstream_forbidden', status)
+
+    def rejected_response(status):
+        content = rejection(status)
+        if stream:
+            return Response(encode_event(content) + DONE, media_type="text/event-stream", headers=sse_headers)
+        return JSONResponse(content, status_code=status)
+
     try:
         await guard.before_send(provider)
     except ProtectionBlocked as exc:
-        if exc.code != 'codearts_paused':
+        if exc.code not in ('buddy_paused', 'codearts_paused'):
             raise
-        paused = codearts_error(exc.message, exc.code)
+        paused = channel_error(exc.message, exc.code)
         if stream:
             return Response(encode_event(paused) + DONE, media_type="text/event-stream", headers=sse_headers)
         return JSONResponse(paused, status_code=403)
@@ -623,14 +633,19 @@ async def _plugin_chat(body: ChatRequest, request: Request):
             await upstream.aclose()
         await observe_error_value(guard, detail, provider=provider, http_status=403)
         guard.check()
-        if stream:
-            return Response(encode_event(rejection) + DONE, media_type="text/event-stream", headers=sse_headers)
-        return JSONResponse(rejection, status_code=403)
+        return rejected_response(403)
     if upstream.status_code != 200:
         try:
-            await guard.observe_failure(f'http_{upstream.status_code}')
-            guard.check()
-            detail = await upstream.aread()
+            if provider == 'buddy' and upstream.status_code in (400, 403):
+                detail = await upstream.aread()
+                if await observe_error_value(guard, detail, provider=provider, observe_other=False):
+                    return rejected_response(upstream.status_code)
+                await guard.observe_failure(f'http_{upstream.status_code}')
+                guard.check()
+            else:
+                await guard.observe_failure(f'http_{upstream.status_code}')
+                guard.check()
+                detail = await upstream.aread()
         finally:
             await upstream.aclose()
         return Response(content=detail, status_code=upstream.status_code,
@@ -640,8 +655,8 @@ async def _plugin_chat(body: ChatRequest, request: Request):
             content = await upstream.aread()
             reason = await observe_error_value(guard, content, provider=provider)
             guard.check()
-            if reason == 'codearts_http_403':
-                return JSONResponse(rejection, status_code=403)
+            if reason in ('codearts_http_403', 'buddy_channel_11128'):
+                return rejected_response(403)
         finally:
             await upstream.aclose()
         return Response(content=content, status_code=200,
@@ -653,13 +668,13 @@ async def _plugin_chat(body: ChatRequest, request: Request):
             async for chunk in upstream.aiter_bytes():
                 completed, denied = await observer.feed(chunk)
                 guard.check()
-                if provider != 'codearts':
+                if provider not in ('buddy', 'codearts'):
                     yield chunk
                     continue
                 for frame in completed:
                     yield frame
                 if denied:
-                    yield encode_event(rejection) + DONE
+                    yield encode_event(rejection()) + DONE
                     return
         except ProtectionBlocked:
             yield encode_event(error_body('模型调用已暂停，请在管理页复制诊断信息交给 AI 排查。',

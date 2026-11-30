@@ -28,12 +28,13 @@ function render(data) {
   if(!data)return
   latest=data
   host.hidden=false
-  const paused=data.paused||data.codearts_paused
+  const channels=[data.codearts_paused?'CodeArts':null,data.buddy_paused?'Buddy':null].filter(Boolean)
+  const paused=data.paused||channels.length>0
   host.classList.toggle('protection-paused',paused)
   message.textContent=data.paused
     ? data.message+' 请复制诊断信息，发给 AI 排查后手动恢复。'+(data.persisted?'':' 暂停状态保存失败，请检查磁盘权限。')
-    : data.codearts_paused
-      ? 'CodeArts 连续被上游拒绝，已暂停该渠道。检查后可恢复。'+(data.persisted?'':' 暂停状态保存失败，请检查磁盘权限。')
+    : channels.length
+      ? `${channels.join('、')} 已暂停。请核对上游拒绝原因后恢复。`+(data.persisted?'':' 暂停状态保存失败，请检查磁盘权限。')
     : data.recent_failure_count
       ? `最近一分钟有 ${data.recent_failure_count} 次上游故障；请复制诊断信息发给 AI 检查，连续故障会暂停调用。`
       : data.recent_network_failure_count
@@ -46,7 +47,7 @@ function render(data) {
   copy.hidden=!paused&&!data.recent_failure_count&&!data.recent_network_failure_count&&!data.recent_codearts_failure_count
   document.title=data.paused?'[调用已暂停] '+originalTitle:originalTitle
 }
-async function update(){ try{render(await request())}catch{if(latest?.paused||latest?.codearts_paused)result.textContent='状态刷新失败，暂停提醒保留。'} }
+async function update(){ try{render(await request())}catch{if(latest?.paused||latest?.codearts_paused||latest?.buddy_paused)result.textContent='状态刷新失败，暂停提醒保留。'} }
 pause.addEventListener('click',async()=>{
   try{render(await request({method:'protection.pause',payload:{}}))}catch(error){result.textContent=error.message}
 })
@@ -62,6 +63,7 @@ copy.addEventListener('click',async()=>{
     recent_failure_count:latest.recent_failure_count,last_issue_at:latest.last_issue_at,
     recent_network_failure_count:latest.recent_network_failure_count,
     codearts_paused:latest.codearts_paused,recent_codearts_failure_count:latest.recent_codearts_failure_count,
+    buddy_paused:latest.buddy_paused,
     paused:latest.paused,state_saved:latest.persisted,
     max_active_requests:latest.max_active_requests,max_dispatch_per_minute:latest.max_dispatch_per_minute}
   const text='请协助排查网关暂停原因；请勿要求上传账号配置、Cookie、访问令牌或刷新令牌。\n'+JSON.stringify(diagnostic,null,2)

@@ -142,6 +142,57 @@ class ProtectionTests(unittest.IsolatedAsyncioTestCase):
 
 
 class ProtectionRoutingTests(unittest.IsolatedAsyncioTestCase):
+    async def test_buddy_channel_denial_stops_only_buddy_across_restart(self):
+        from unittest.mock import patch
+
+        from account_manager import AccountManager
+        from config import Settings
+        from main import app
+
+        class RejectedStream(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                yield b'data: {"choices":[],"error":{"message":"Illegal API invocation from'
+                yield b' an unapproved channel; fixture-private-text"}}\n\n'
+
+        for stream in (False, True):
+            with self.subTest(stream=stream), tempfile.TemporaryDirectory() as folder:
+                calls = []
+
+                async def chat(body, *, stream):
+                    calls.append(body['model'])
+                    if body['model'] == 'codearts/fixture':
+                        return httpx.Response(200, json={'choices': [{'message': {'content': 'fixture'}}]})
+                    if stream:
+                        return httpx.Response(200, stream=RejectedStream(),
+                                              headers={'Content-Type': 'text/event-stream'})
+                    return httpx.Response(400, json={'error': {
+                        'code': 11128, 'message': 'fixture-private-text'}})
+
+                path = Path(folder) / 'protection.json'
+                guard = DispatchProtection(path)
+                pool = AccountManager(Settings(accounts=[]))
+                web = SimpleNamespace(pool=pool, protection=guard, plugin=SimpleNamespace(chat=chat))
+                with patch.dict(app.state._state, pool=pool, web=web, api_key=b'fixture-key'):
+                    async with httpx.AsyncClient(base_url='http://test', transport=httpx.ASGITransport(app=app),
+                            headers={'Authorization': 'Bearer fixture-key'}) as client:
+                        async def send(model, stream=False):
+                            return await client.post('/v1/chat/completions', json={'model': model, 'stream': stream,
+                                'messages': [{'role': 'user', 'content': 'fixture'}]})
+
+                        rejected = await send('buddy/fixture', stream)
+                        self.assertEqual(rejected.status_code, 200 if stream else 400)
+                        self.assertIn('upstream_channel_rejected', rejected.text)
+                        self.assertNotIn('fixture-private-text', rejected.text)
+                        self.assertTrue(guard.buddy_paused)
+                        self.assertFalse(guard.paused)
+                        self.assertTrue(DispatchProtection(path).buddy_paused)
+                        blocked = await send('buddy/fixture')
+                        self.assertEqual(blocked.json()['error']['code'], 'buddy_paused')
+                        self.assertEqual((await send('codearts/fixture')).status_code, 200)
+                        self.assertEqual(calls, ['buddy/fixture', 'codearts/fixture'])
+                        await guard.resume()
+                        self.assertFalse(DispatchProtection(path).buddy_paused)
+
     async def test_codearts_403_reports_rejection_and_pauses_only_codearts(self):
         from unittest.mock import patch
 
