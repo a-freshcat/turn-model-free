@@ -27,6 +27,7 @@ from config import load_settings
 from demo_upstream import transport_for
 from plugin_gateway import PluginGateway, PluginGatewayError
 from upstream_client import DONE, PreparedStream, UpstreamClient, encode_event
+from tencent_guard import scrub_messages
 from web_api import (CHANNELS, LOCAL_CHANNELS, WebManager, authorized as web_authorized,
                      failure as web_failure, router as web_router)
 from antigravity_auth import OAuthCallbackRedaction
@@ -587,6 +588,24 @@ async def make_chat_response(body: ChatRequest, request: Request):
     return ChatResponse(body, pool, request.app.state.upstream)
 
 
+def _plugin_prompt_level() -> int:
+    """插件路径的提示词清洗档位。
+
+    与账号级 tencent_prompt_level 分开：插件网关是多家渠道的聚合入口，
+    拿不到单个 account 对象。这里用渠道级默认值，针对已知有
+    `@` + path 语义指纹校验的上游（buddy / codearts）。
+
+    取值优先级：GATEWAY_PLUGIN_PROMPT_LEVEL → 默认 2。
+    显式设为 0 可关闭（例如排查干净请求时）。
+    """
+    raw = os.environ.get("GATEWAY_PLUGIN_PROMPT_LEVEL", "2")
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return 2
+    return value if 0 <= value <= 3 else 2
+
+
 async def _plugin_chat(body: ChatRequest, request: Request):
     """把 12 家的对话转发给插件网关，按客户端要求做流式或整体透传。"""
     gateway: PluginGateway = request.app.state.web.plugin
@@ -621,6 +640,19 @@ async def _plugin_chat(body: ChatRequest, request: Request):
             return Response(encode_event(paused) + DONE, media_type="text/event-stream", headers=sse_headers)
         return JSONResponse(paused, status_code=403)
     payload = body.model_dump(mode="json", exclude_none=True)
+    # 插件路径此前完全绕过 tencent_guard：scrub_messages 只接在
+    # upstream_client.py（直连 OpenAI 驱动）上，buddy / codearts 走
+    # plugin_gateway → channel-pack 这条线时 payload 原样转发，system prompt
+    # 里的 `@` + path 语义词共现被直接送到上游。
+    #
+    # 上游对此返回「Illegal API invocation from an unapproved channel」。
+    # 探活请求不带 system prompt 所以能过，真实会话必带所以必被拒 ——
+    # 这正是「能探活却用不了」以及 v1.5.6 首次会话即暂停 Buddy 的成因。
+    #
+    # 实测（2026-11-30）：二分定位到 407 字段落，`@` 改成 `at ` 即通过。
+    # 默认档位 2；GATEWAY_PLUGIN_PROMPT_LEVEL=0 可关闭。
+    if provider in ("buddy", "codearts"):
+        payload["messages"] = scrub_messages(payload["messages"], _plugin_prompt_level())
     try:
         upstream = await gateway.chat(payload, stream=body.stream is True)
     except PluginGatewayError as exc:

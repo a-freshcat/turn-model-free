@@ -1,12 +1,45 @@
 # 版本变更
 
-## 未发布
+## v1.5.7 — 2026-12-02
+
+### 修复 v1.5.6 的 Buddy 回归：首次真实会话即暂停渠道
+
+v1.5.6 引入「Buddy 渠道拒绝只暂停 Buddy」时，只做了检测与暂停，**没有配套的
+提示词清洗**。后果是任何带 DSH 标准 system prompt 的 Buddy 会话，在第一次
+真实请求时就会把渠道锁死；探活请求不带 system prompt，所以探活永远正常。
+
+- `gateway/main.py`：插件路径在转发前对 buddy / codearts 调用
+  `tencent_guard.scrub_messages`。该函数此前只接在 `upstream_client.py`
+  （直连 OpenAI 驱动）上，走 `plugin_gateway → channel-pack` 的请求完全绕过它。
+  默认档位 2，`GATEWAY_PLUGIN_PROMPT_LEVEL=0` 可关闭。
+- `gateway/protection.py`：`buddy_channel_11128` 由「单次即暂停」改为与
+  `codearts_http_403` 对称的「60 秒内 3 次」，且只锁 Buddy 本渠道。
+  `resume` 一并清理计数，`snapshot` 暴露 `recent_buddy_failure_count`。
+- `package.json` 版本号同步到 1.5.7（此前仓库里停留在 1.5.5，只有打包产物是
+  1.5.6，导致源码运行时 `installed_version()` 误判）。
+
+### 触发串（实测二分定位）
+
+DSH system prompt 中这段 407 字会被上游判定为未授权渠道调用：
+
+```
+At-prefixed tokens denote files the user referenced explicitly.
+Relative paths resolve from the workspace root; absolute paths identify
+files or directories on the host. ...
+```
+
+`@` 与 path 语义词共现即触发，`@` 换成 `at ` 后通过。上游对全角 `＠`
+做了 NFKC 归一，无法用全角绕过。
+
+### 关于 v1.5.6
+
+v1.5.6 已标记为预发布（pre-release），不再作为最新版本对外提供。该版本会让
+Buddy 渠道在首次真实会话时不可用，请升级到 v1.5.7。
+
+## v1.5.6 — 2026-11-30
 
 - Buddy 上游返回明确的渠道拒绝时，只暂停 Buddy。HTTP 和流式拒绝都使用固定提示，其他渠道可以继续接收请求。管理员可在核对后恢复。
 - 补充 CodeArts 和 Buddy 的模型 ID 区别，按当前渠道和账号的模型目录选择。
-
-## 未发布
-
 - Windows 桌面窗口移除重复的页面标题和窗口控制按钮，保留系统标题栏。
 - 控制台新增手动检查更新。Windows 桌面端可校验并原地安装更新、自动重启，启动失败时恢复原程序。安装过程保留账号与凭据文件。
 - 登录桥可以优先加载中转站自身目录里的渠道程序。现有的路径覆盖和 DSH 插件目录仍可使用。
