@@ -142,7 +142,14 @@ class ProtectionTests(unittest.IsolatedAsyncioTestCase):
 
 
 class ProtectionRoutingTests(unittest.IsolatedAsyncioTestCase):
-    async def test_buddy_channel_denial_stops_only_buddy_across_restart(self):
+    async def test_buddy_channel_denial_stops_only_buddy_after_threshold(self):
+        """Buddy 渠道拒绝要累计 3 次（60 秒内）才暂停，且只锁 Buddy 本渠道。
+
+        v1.5.6 原实现是「单次即暂停」。因为上游的渠道校验会被 system prompt
+        里的 `@` + path 语义词触发，而探活请求不带 system prompt 所以永远正常，
+        结果第一次真实会话就把渠道锁死。v1.5.7 改为与 codearts_http_403 对称的
+        阈值策略，并配合 main.py 的提示词清洗（见 scrub 相关用例）。
+        """
         from unittest.mock import patch
 
         from account_manager import AccountManager
@@ -179,19 +186,29 @@ class ProtectionRoutingTests(unittest.IsolatedAsyncioTestCase):
                             return await client.post('/v1/chat/completions', json={'model': model, 'stream': stream,
                                 'messages': [{'role': 'user', 'content': 'fixture'}]})
 
-                        rejected = await send('buddy/fixture', stream)
-                        self.assertEqual(rejected.status_code, 200 if stream else 400)
-                        self.assertIn('upstream_channel_rejected', rejected.text)
-                        self.assertNotIn('fixture-private-text', rejected.text)
+                        # 前两次拒绝只计数，不锁渠道
+                        for attempt in (1, 2):
+                            rejected = await send('buddy/fixture', stream)
+                            self.assertEqual(rejected.status_code, 200 if stream else 400)
+                            self.assertIn('upstream_channel_rejected', rejected.text)
+                            self.assertNotIn('fixture-private-text', rejected.text)
+                            self.assertFalse(guard.buddy_paused, f'第 {attempt} 次不该暂停')
+                            self.assertFalse(guard.paused)
+
+                        # 第三次达到阈值
+                        await send('buddy/fixture', stream)
                         self.assertTrue(guard.buddy_paused)
                         self.assertFalse(guard.paused)
                         self.assertTrue(DispatchProtection(path).buddy_paused)
+
+                        # 锁住后 buddy 被拦，其它渠道照常
                         blocked = await send('buddy/fixture')
                         self.assertEqual(blocked.json()['error']['code'], 'buddy_paused')
                         self.assertEqual((await send('codearts/fixture')).status_code, 200)
-                        self.assertEqual(calls, ['buddy/fixture', 'codearts/fixture'])
+
                         await guard.resume()
                         self.assertFalse(DispatchProtection(path).buddy_paused)
+                        self.assertEqual(len(guard.buddy_failures), 0)
 
     async def test_codearts_403_reports_rejection_and_pauses_only_codearts(self):
         from unittest.mock import patch

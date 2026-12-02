@@ -68,6 +68,10 @@ class DispatchProtection:
         self.codearts_failures = deque()
         self.codearts_paused = False
         self.buddy_paused = False
+        # 与 codearts_http_403 对称的失败计数：原实现单次 11128 就置
+        # buddy_paused=True，一旦提示词清洗漏了某段文本，第一次真实会话
+        # 就会把 Buddy 锁死。
+        self.buddy_failures = deque()
         self.last_issue_at = 0
         self.paused, self.reason, self.occurred_at, self.http_status = False, '', 0, None
         self.persisted = True
@@ -185,6 +189,7 @@ class DispatchProtection:
             self.codearts_failures.clear()
             self.codearts_paused = False
             self.buddy_paused = False
+            self.buddy_failures.clear()
             self.last_issue_at = 0
             self._save()
             if not self.persisted:
@@ -193,9 +198,17 @@ class DispatchProtection:
 
     async def observe_failure(self, reason):
         if reason == 'buddy_channel_11128':
+            # 原实现单次即暂停，第一次被拒就把 Buddy 锁死。上游的渠道校验
+            # 会因 system prompt 里某段文本（`@` + path 语义词）而触发，
+            # 探活请求太干净所以能过、真实会话必被拒。
+            # 这里与 codearts_http_403 对齐：60 秒内 3 次才暂停，只锁本渠道。
             async with self.lock:
+                now = time.monotonic()
+                while self.buddy_failures and self.buddy_failures[0] <= now - 60:
+                    self.buddy_failures.popleft()
+                self.buddy_failures.append(now)
                 self.last_issue_at = time.time()
-                if not self.buddy_paused:
+                if not self.buddy_paused and len(self.buddy_failures) >= 3:
                     self.buddy_paused = True
                     self._save()
             return
@@ -257,16 +270,20 @@ class DispatchProtection:
                 self.network_failures.popleft()
             while self.codearts_failures and self.codearts_failures[0] <= time.monotonic() - 60:
                 self.codearts_failures.popleft()
+            while self.buddy_failures and self.buddy_failures[0] <= time.monotonic() - 60:
+                self.buddy_failures.popleft()
             return {'paused': self.paused, 'reason': self.reason,
                 'codearts_paused': self.codearts_paused, 'recent_codearts_failure_count': len(self.codearts_failures),
                 'buddy_paused': self.buddy_paused,
+                'recent_buddy_failure_count': len(self.buddy_failures),
                 'message': MESSAGES.get(self.reason, '模型调用保护已启用。'),
                 'occurred_at': self.occurred_at, 'http_status': self.http_status,
                 'active_requests': len(self.active), 'max_active_requests': self.concurrency,
                 'max_dispatch_per_minute': self.per_minute, 'persisted': self.persisted,
                 'recent_failure_count': len(self.failures),
                 'recent_network_failure_count': len(self.network_failures),
-                'last_issue_at': self.last_issue_at if self.failures or self.network_failures or self.codearts_failures else 0,
+                'last_issue_at': self.last_issue_at if (self.failures or self.network_failures
+                    or self.codearts_failures or self.buddy_failures) else 0,
                 'help': '暂停后请复制诊断信息，发给 AI 或维护者排查。请勿粘贴账号配置、Cookie 或令牌。'}
 
 
