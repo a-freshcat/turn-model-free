@@ -3,16 +3,16 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>白嫖模型接入 · 抄写版演示（dsh-our-free-model 2.5.4）</title>
+<title>白嫖模型接入 · 演示</title>
 <link rel="stylesheet" href="./demo.css">
 </head>
 <body>
 <div class="demo-shell">
   <header class="demo-head">
-    <h1>白嫖模型接入 · 抄写版</h1>
+    <h1>白嫖模型接入 · 演示</h1>
     <span class="demo-badge" id="build-info"></span>
     <p>
-      页面代码抄自 <code>dsh-our-free-model</code> 的 <code>client.js</code>（逐字节复制），
+      页面为自包含渠道界面实现，
       后端是 <code>src/mock/pack.mjs</code> 的假渠道包：<b>不联网、不登录、不读真实凭据</b>。
       右侧可以切场景、切语言、看每一次 RPC。
     </p>
@@ -50,11 +50,10 @@
         <code>account.list</code> / <code>model.list</code>。
       </p>
       <p class="demo-note" style="margin-top:8px">
-        想对照真插件：<code>~/.dsh/profiles/desktop/node_modules/dsh-our-free-model/client.js</code>
-        第 4165–4861 行就是这一页；防护层源码来自
-        <code>main_repai/our-free-model-codearts/tencent-gate-guard.js</code>。
+        页面组件与防护层均随本仓库分发，防护层源码位于
+        <code>src/guard/tencent-gate.js</code>。
         <code>node scripts/extract.mjs --check</code> 与 <code>node scripts/merge-guard.mjs --check</code>
-        可校验两处都没漂移。
+        可校验产物与源码一致、没有漂移。
       </p>
     </section>
   </aside>

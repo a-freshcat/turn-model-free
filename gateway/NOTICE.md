@@ -6,8 +6,7 @@
 - 检查的 Git 树：03729233d039fff44ca34cf1c7cddb355c392099
 - 源文件：src/guard/tencent-gate.js、src/guard/pipeline.mjs
 
-源仓库 package.json 声明 MIT，README 标注防护层源于 dsh-our-free-model v2.5.4。
-本项目保留来源信息；Python 实现与 FastAPI 网关为本次新增代码。
+源仓库 package.json 声明 MIT。本项目保留来源信息；Python 实现与 FastAPI 网关为本次新增代码。
 
 Python 清洗器重新实现内置规则，没有移植宿主环境绑定、用户自定义规则配置、
 WeakSet 异常登记与 JavaScript 遥测。路径占位符冲突时保留原文；引号路径扫描限制在当前行。

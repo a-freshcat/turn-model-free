@@ -25,7 +25,7 @@
 ## 环境要求
 
 - Python **3.10+**。
-- 使用 DSH 插件渠道时，需要 **Node.js 22+** 及已安装的 `dsh-our-free-model` 插件。DSH 自带网关未启动时，本程序会在本机备用端口拉起同源网关。
+- 使用插件渠道时，需要 **Node.js 22+**。插件渠道为本程序自包含，直接使用随包分发的渠道运行时，无需另装 DSH 插件。
 - 仅使用 Antigravity 或导入 OpenAI 兼容上游时，无需启用插件渠道。
 
 ## 安装与启动
@@ -79,7 +79,7 @@ launch-web.cmd --no-browser
 
 同一个渠道里放多把 Key 就是独立号池：并发按 `max_concurrency` 计，`429` 用 20 秒起步的短退避换下一把钥匙，被撤销的 Key 自动停用。
 
-**DSH 插件渠道**：先运行 DSH 并启用插件网关。页面通过插件管理账号与积分，对话默认转发到 `127.0.0.1:8326`；该端口与本项目管理页的 `8199` 独立。
+**插件渠道**：由本程序内置的渠道运行时管理账号与积分，对话由本程序自己的网关转发；管理页监听 `8199`，内部渠道网关使用本机独立端口，两者互不影响。
 
 **已有兼容上游**：使用导入入口，按 [accounts.example.json](gateway/accounts.example.json) 配置接口地址、凭据和模型映射。
 
@@ -161,7 +161,7 @@ curl.exe --noproxy "*" --fail-with-body --max-time 30 -N http://127.0.0.1:8199/v
 
 ## 借鉴
 
-界面与腾讯 11128 防护层借鉴 `dsh-our-free-model`；Antigravity 协议实现参考 [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI)。感谢相关项目，来源与许可说明见 [NOTICE](gateway/NOTICE.md)。
+腾讯 11128 防护层为本项目自行实现；Antigravity 协议实现参考 [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI)。感谢相关项目，协议来源与许可说明见 [NOTICE](gateway/NOTICE.md)。
 
 生成超时与生图能力边界见 [说明](docs/generation-timeouts.md)。本版未提供原生生图。
 
