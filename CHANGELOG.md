@@ -1,5 +1,51 @@
 # 版本变更
 
+## v1.5.8 — 2026-12-13
+
+### 修复长会话 503 ReadError：统一两层网关请求体上限
+
+长会话（大量历史消息 + 图片）偶发 `503 ReadError`。根因是**两层网关的请求体
+上限不一致**，且内层超限时静默断链：
+
+| 网关 | 修复前 | 修复后 |
+|---|---:|---:|
+| DSH 入口 `8199`（`RequestLimitsMiddleware`） | 32 MiB | 32 MiB |
+| 插件网关 `18326`（`pack.js` 的 `BODY_LIMIT`） | 16 MiB | 32 MiB |
+
+内层 `pack.js` 超限时直接 `request2.destroy()` 销毁 socket 且不回包，外层只看到
+「连接被 reset」。而 `PluginGateway.chat()` 用宽泛的 `except httpx.HTTPError`
+把 ReadError 当成「网关没起来」，去重连并报「启动失败」，还会把同一轮对话重发
+一次——最终表现为 `503 ReadError`。
+
+- **`gateway/scripts/patch-channel-body-limit.mjs`（新增）**：对用户已安装的
+  `pack.js` 打幂等补丁——`BODY_LIMIT` 改为读 `GATEWAY_MAX_REQUEST_BYTES`
+  （默认 32 MiB，clamp 1 KiB~128 MiB），超限不再销毁 socket，改为排空剩余字节
+  后正常回 413。锚点唯一性、幂等、`node --check` 语法自检、`.bak` 备份齐备。
+- **两个启动器**（`launch_web.py` / `launch_desktop.py`）在起服务前调用一次
+  该补丁（幂等、找不到 node 或 pack.js 时仅告警不阻断；`GATEWAY_SKIP_PACK_PATCH=1`
+  可跳过），使**升级后自动内层 32 MiB**，无需手工改插件。
+- **`gateway/plugin_gateway.py`**：只有 `ConnectError` / `ConnectTimeout`
+  （尚未建立连接）才重试一次并给「启动失败」帮助；`ReadError` 等中途断链单独
+  成一条「通信中断（类型，请求体 N 字节）」，不再重发已提交的对话。
+- **`gateway/request_limits.py`**：超限 413 的提示带上具体字节数。
+- **`gateway/main.py`**：插件返回 413 时明确回 `request_too_large`，且**不计入**
+  号池传输失败、不触发保护暂停。
+
+### 测试
+
+- 新增 `gateway/tests/test_channel_body_limit_patch.py`（5 项）：补丁幂等 / CRLF
+  源 / 锚点漂移整体失败 / dry-run 不改文件 / 语法仍合法。
+- 新增 `gateway/tests/test_startup_body_limit_wiring.py`（4 项）：两个启动器都
+  在起服务前调用补丁，且失败不阻断。
+- `test_plugin_accounts.py` 新增两项：ReadError 不重发、不误报「启动失败」；
+  413 不计传输失败。
+
+验证：本机对**原始 pack.js** 应用补丁后与修复版逐字节等价；补丁二次运行「已打过，
+跳过」。网关全量 388 项通过（3 项为既有环境相关用例：时区 `test_console`、
+依赖真实插件状态的 `test_bridge_login` / `test_capabilities`，与本版无关，基线
+即失败）。原始失败请求未记录字节数，故本修复是一致性与预防性修复，不是对某一条
+具体大包的精确复现。
+
 ## v1.5.7 — 2026-12-02
 
 ### 修复 v1.5.6 的 Buddy 回归：首次真实会话即暂停渠道

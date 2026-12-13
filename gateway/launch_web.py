@@ -5,6 +5,7 @@ import asyncio
 import json
 import os
 import secrets
+import shutil
 import socket
 import subprocess
 import sys
@@ -35,6 +36,43 @@ def _open_browser(url: str) -> None:
         os.startfile(url)
     elif not webbrowser.open(url, new=2):
         raise OSError("No browser accepted the URL")
+
+
+def ensure_channel_body_limit_patch() -> None:
+    """启动时把内层插件网关的请求体上限对齐到 32 MiB（幂等）。
+
+    内层 `pack.js`（插件网关 18326）把请求体写死成 16 MiB，而本网关默认 32 MiB。
+    长会话（大量历史 + 图片）时外层放行、内层先到 16 MiB 就销毁 socket 且不回包，
+    外层只看到连接被 reset，最终表现为 DSH 的 `503 ReadError`。
+
+    这里在启动时对**用户已安装的** `pack.js` 打一次补丁：BODY_LIMIT 改为读
+    `GATEWAY_MAX_REQUEST_BYTES`、默认 32 MiB，超限改为正常回 413。脚本本身幂等，
+    已打过就跳过；找不到 node 或 pack.js 时只告警不阻断启动（Python 层的 413
+    兜底仍在）。设置 `GATEWAY_SKIP_PACK_PATCH=1` 可显式跳过。
+    """
+    if os.environ.get("GATEWAY_SKIP_PACK_PATCH") == "1":
+        return
+    script = ROOT / "scripts" / "patch-channel-body-limit.mjs"
+    if not script.is_file():
+        return
+    node = shutil.which("node")
+    if not node:
+        # 没有 node 就跑不了插件登录桥，网关本就会降级；这里不额外报错。
+        return
+    try:
+        # 与登录桥一致：绝不让 node 子进程弹自己的控制台窗口。
+        result = subprocess.run(
+            [node, str(script)],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=60, cwd=str(ROOT), **_hidden(),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return
+    out = ((result.stdout or "") + (result.stderr or "")).strip()
+    # 只在与「本次真的打了补丁」相关时提示一次；已打过/找不到文件保持安静，
+    # 避免每次启动都刷一行噪音。
+    if result.returncode == 0 and "已写入" in out:
+        print(out, flush=True)
 
 
 API_KEY_FILE = ROOT / ".gateway-api-key"
@@ -246,6 +284,9 @@ def main() -> int:
     # 「网关坏了」。优先环境变量，其次落盘的 key 文件，最后才新生成。
     if not os.environ.get("GATEWAY_API_KEY"):
         os.environ["GATEWAY_API_KEY"] = _load_or_create_api_key()
+
+    # 把内层插件网关的 16 MiB 请求体上限对齐到 32 MiB（幂等，失败不阻断启动）。
+    ensure_channel_body_limit_patch()
 
     # 先探端口，再打印「Mode / 密钥 / 请保持窗口打开」。
     # 若端口被自身旧网关占用，先尝试自动接管清理；若仍被占则报错退出。

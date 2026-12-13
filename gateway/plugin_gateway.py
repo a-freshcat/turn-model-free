@@ -188,37 +188,29 @@ class PluginGateway:
         返回**未读取的 httpx 响应**：调用方自己决定是流式转发还是整体读取，
         这样流式语义（尤其是 SSE 的逐帧转发）不被这里吞掉。
         """
-        headers = {**self.headers(), "Content-Type": "application/json",
-                   "Accept": "text/event-stream" if stream else "application/json"}
         client = httpx.AsyncClient(timeout=httpx.Timeout(self.timeout + 240, connect=5),
                                    trust_env=False)
         try:
-            request = client.build_request("POST", self.base_url + "/v1/chat/completions",
-                                           headers=headers, json=body)
-            response = await client.send(request, stream=True)
-        except httpx.HTTPError as exc:
-            # DSH 桌面端的 8326 没起时，由桥接子进程在备用端口拉起同源网关再试一次。
-            if await self._ensure_bridge_gateway():
+            for attempt in range(2):
                 headers = {**self.headers(), "Content-Type": "application/json",
                            "Accept": "text/event-stream" if stream else "application/json"}
+                request = client.build_request("POST", self.base_url + "/v1/chat/completions",
+                                               headers=headers, json=body)
                 try:
-                    request = client.build_request("POST", self.base_url + "/v1/chat/completions",
-                                                   headers=headers, json=body)
                     response = await client.send(request, stream=True)
-                except httpx.HTTPError as retry_exc:
-                    # 关闭连接必须屏蔽取消：请求已被取消时裸 await aclose() 会在
-                    # 第一个 checkpoint 抛出 Cancelled，client 与 socket 就漏了。
-                    with anyio.CancelScope(shield=True):
-                        await client.aclose()
+                    break
+                except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+                    # 只在尚未建立连接时切换一次，避免重复发送已提交的对话。
+                    if attempt == 0 and await self._ensure_bridge_gateway():
+                        continue
                     raise PluginGatewayError(
-                        f"转发到插件网关失败（{type(retry_exc).__name__}）。"
+                        f"转发到插件网关失败（{type(exc).__name__}）。"
                         + self._connect_help()) from None
-            else:
-                with anyio.CancelScope(shield=True):
-                    await client.aclose()
-                raise PluginGatewayError(
-                    f"转发到插件网关失败（{type(exc).__name__}）。"
-                    + self._connect_help()) from None
+                except httpx.HTTPError as exc:
+                    raise PluginGatewayError(
+                        f"插件网关 {request.url.host}:{request.url.port} 通信中断"
+                        f"（{type(exc).__name__}，请求体 {len(request.content)} 字节）。"
+                        "请重试，若长会话反复失败，请压缩上下文或减少图片附件。") from None
         except BaseException:
             with anyio.CancelScope(shield=True):
                 await client.aclose()

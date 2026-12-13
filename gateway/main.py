@@ -658,6 +658,10 @@ async def _plugin_chat(body: ChatRequest, request: Request):
     except PluginGatewayError as exc:
         await guard.observe_failure('plugin_transport')
         return error_response(503, str(exc), "plugin_gateway_unavailable", "api_error")
+    if upstream.status_code == 413:
+        await upstream.aclose()
+        return error_response(413, '插件网关请求体过大，请压缩会话上下文或减少图片附件后重试。',
+                              'request_too_large', 'invalid_request_error')
     if provider == 'codearts' and upstream.status_code == 403:
         try:
             detail = await upstream.aread()

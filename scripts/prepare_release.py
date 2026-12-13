@@ -29,6 +29,7 @@ REQUIRED = {
     'gateway/main.py', 'gateway/launch_desktop.py', 'gateway/plugin_gateway.py',
     'gateway/scripts/pack_bridge.mjs', 'gateway/scripts/pack_gateway.mjs',
     'gateway/scripts/patch-raccoon-cooldown.mjs',
+    'gateway/scripts/patch-channel-body-limit.mjs',
     'gateway/web/console.html', 'gateway/web/console.css', 'gateway/web/console.mjs',
     'launch-desktop.cmd', 'gateway/launch-desktop.cmd',
     'launcher/TurnModelFreeLauncher.cs', 'launcher/app.ico',

@@ -615,6 +615,42 @@ class ChatRoutingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status_code, 503)
         self.assertIn("DSH", response.text)
 
+    async def test_read_error_does_not_replay_or_report_missing_listener(self):
+        """连接中途 reset（内层 16 MiB 断链的典型表现）不得误报成「网关没起来」。
+
+        回归：内层 pack.js 超限会 destroy socket，外层看到 ReadError。修复前它
+        被宽泛的 `except httpx.HTTPError` 当成「连不上」去重连并报「启动失败」，
+        而且会把同一轮对话重发一次。现在只有 ConnectError/ConnectTimeout 才
+        重试一次；ReadError 直接报「通信中断」并带上请求体字节数。
+        """
+        from unittest.mock import AsyncMock, patch
+
+        bridge = AsyncMock()
+        self.web.plugin = PluginGateway(port=18326, key="test", bridge=bridge)
+        with patch.object(httpx.AsyncClient, "send", side_effect=httpx.ReadError("reset")) as send:
+            with self.assertRaises(PluginGatewayError) as raised:
+                await self.web.plugin.chat({"messages": []}, stream=True)
+        send.assert_awaited_once()
+        bridge.call.assert_not_awaited()
+        self.assertIn("ReadError", str(raised.exception))
+        self.assertIn("字节", str(raised.exception))
+        self.assertNotIn("启动失败", str(raised.exception))
+
+    async def test_plugin_413_does_not_count_as_transport_failure(self):
+        """内层 413 是「请求体过大」，不该计入号池传输失败或触发保护暂停。"""
+        from unittest.mock import AsyncMock, patch
+
+        self.web.plugin = _FakePlugin(["codearts/GLM-5.2"])
+        self.web.plugin.chat = AsyncMock(return_value=httpx.Response(413))
+        with patch.object(self.web.protection, "observe_failure") as failure:
+            response = await self.client.post(
+                "/v1/chat/completions",
+                json={"model": "codearts/GLM-5.2", "messages": [{"role": "user", "content": "hi"}]},
+                headers={"Authorization": "Bearer chat-test-key"})
+        self.assertEqual(response.status_code, 413)
+        self.assertEqual(response.json()["error"]["code"], "request_too_large")
+        failure.assert_not_called()
+
 
 class RealPluginIntegrationTests(unittest.IsolatedAsyncioTestCase):
     """真机：插件在跑时，模型清单与账号必须真的取到。

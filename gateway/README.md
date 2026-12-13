@@ -263,6 +263,13 @@ $env:GATEWAY_ACCOUNTS = (Join-Path (Get-Location) "accounts.json")
    单个 SSE 事件最大 1 MiB，JSON 响应最大 8 MiB；仅元数据开头有数量与大小上限。
 8. 上游标准字段及 JSON 扩展参数透传，保留工具调用关联信息、usage、logprobs 等。
    具体 tools/多模态/音频能力仍由上游决定。本项目实现 Chat Completions 与模型列表，不包含 Responses 等其他 API。
+9. 请求体上限：本入口 `RequestLimitsMiddleware` 默认 **32 MiB**，可用
+   `GATEWAY_MAX_REQUEST_BYTES` 调整（clamp 1 KiB~128 MiB）；超限回 **413**
+   `request_too_large`。插件网关（`18326`）的 `pack.js` 原本写死 16 MiB 且超限
+   会直接断链，正是长会话 `503 ReadError` 的根因。启动器会在起服务前用
+   `scripts/patch-channel-body-limit.mjs` 把插件侧对齐到同一环境变量（幂等，
+   对已安装的 `pack.js` 生效，可用 `GATEWAY_SKIP_PACK_PATCH=1` 跳过），使内外
+   两层一致为 32 MiB。
 
 `accounts.json` 是启动配置。真实模式下，页面的账号添加/移除/启停及模型开关通过原子替换保存到该配置，
 同时更新当前号池；磁盘写入失败时不更新运行状态。正在处理请求的账号不能移除。

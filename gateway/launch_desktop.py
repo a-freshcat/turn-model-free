@@ -31,6 +31,7 @@ from launch_web import (
     _load_or_create_api_key,
     _port_available,
     _try_takeover_previous_gateway,
+    ensure_channel_body_limit_patch,
     port_in_use_message,
 )
 
@@ -188,6 +189,9 @@ def main():
 
     if not os.environ.get("GATEWAY_API_KEY"):
         os.environ["GATEWAY_API_KEY"] = _load_or_create_api_key()
+
+    # 把内层插件网关的 16 MiB 请求体上限对齐到 32 MiB（幂等，失败不阻断启动）。
+    ensure_channel_body_limit_patch()
 
     # 把 Key 与地址打到控制台：客户端接入、/docs 的 Authorize 都要用它。
     #

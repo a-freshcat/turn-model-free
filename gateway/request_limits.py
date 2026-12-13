@@ -18,6 +18,10 @@ class RequestLimitsMiddleware:
         await JSONResponse({'error': {'message': message, 'type': 'invalid_request_error',
             'param': None, 'code': code}}, status_code=status, headers={'WWW-Authenticate': 'Bearer'} if status == 401 else None)(scope, receive, send)
 
+    async def too_large(self, scope, receive, send):
+        message = f'请求体超过网关上限（{self.max_bytes} 字节），请压缩上下文或减少附件后重试。'
+        return await self.reject(scope, receive, send, 413, 'request_too_large', message)
+
     async def __call__(self, scope, receive, send):
         if scope['type'] != 'http':
             return await self.app(scope, receive, send)
@@ -40,7 +44,7 @@ class RequestLimitsMiddleware:
         except ValueError:
             return await self.reject(scope, receive, send, 400, 'invalid_request', 'Invalid Content-Length.')
         if length > self.max_bytes:
-            return await self.reject(scope, receive, send, 413, 'request_too_large', 'Request body exceeds the size limit.')
+            return await self.too_large(scope, receive, send)
         body = bytearray()
         while True:
             event = await receive()
@@ -48,7 +52,7 @@ class RequestLimitsMiddleware:
                 return
             chunk = event.get('body', b'')
             if len(body) + len(chunk) > self.max_bytes:
-                return await self.reject(scope, receive, send, 413, 'request_too_large', 'Request body exceeds the size limit.')
+                return await self.too_large(scope, receive, send)
             body.extend(chunk)
             if not event.get('more_body', False):
                 break
