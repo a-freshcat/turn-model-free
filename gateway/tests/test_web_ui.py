@@ -264,5 +264,35 @@ class WebUITests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.pool.states), 1)
 
 
+class ReleaseVersionParseTests(unittest.TestCase):
+    """版本号解析必须容忍预发布/构建后缀。
+
+    回归：本机开发版 `VERSION` 常写成 `1.5.8-dev1`，而 `release_version` 早先用
+    `fullmatch` 只认纯三段，`-dev` 后缀解析成 None，面板就把已装好的网关显示成
+    「未知」。现在只取前三段数字，忽略 `-dev` `-rc` `+build` 等后缀。
+    """
+
+    def test_plain_and_prefixed_versions(self):
+        from web_api import release_version
+
+        for value, expected in [
+            ("1.5.8", (1, 5, 8)),
+            ("v1.5.8", (1, 5, 8)),
+            (" 1.5.8\n", (1, 5, 8)),
+            ("1.5.8-dev1", (1, 5, 8)),
+            ("1.5.8-rc.2", (1, 5, 8)),
+            ("1.5.8-beta", (1, 5, 8)),
+            ("1.5.8+build.7", (1, 5, 8)),
+            ("v2.0.0-alpha.1+meta", (2, 0, 0)),
+        ]:
+            self.assertEqual(release_version(value), expected, value)
+
+    def test_invalid_versions_are_none(self):
+        from web_api import release_version
+
+        for value in ["", "1.5", "1.5.8.9", "dev", "v1.x.8", None, 1.58, "1.5.8-"]:
+            self.assertIsNone(release_version(value), value)
+
+
 if __name__ == "__main__":
     unittest.main()

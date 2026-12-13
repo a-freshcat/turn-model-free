@@ -54,9 +54,21 @@ LATEST_RELEASE_API = "https://api.github.com/repos/a-freshcat/turn-model-free/re
 
 
 def release_version(value: Any) -> tuple[int, int, int] | None:
+    """把 `1.5.8` / `v1.5.8` / `1.5.8-dev1` / `1.5.8-rc.2` / `1.5.8+meta` 解析成 (major, minor, patch)。
+
+    只取前三段数字，**忽略预发布/构建后缀**（`-dev` `-rc` `-beta` `+build` 等）。
+
+    为什么必须忽略后缀：面板读本地版本走 `installed_version()`，而本机开发版常写成
+    `1.5.8-dev1`。早先这里用 `re.fullmatch` 只认纯三段，`-dev1` 直接返回 None，
+    面板于是把明明装好的网关显示成「未知」。忽略后缀后，本地开发版也能识别成
+    「基于 1.5.8」，只有真正不存在的版本号（如 `dev`、空串）才返回 None。
+    """
     if not isinstance(value, str):
         return None
-    match = re.fullmatch(r"v?([0-9]{1,9})\.([0-9]{1,9})\.([0-9]{1,9})", value)
+    match = re.match(
+        r"v?([0-9]{1,9})\.([0-9]{1,9})\.([0-9]{1,9})(?:[-+][0-9A-Za-z.+-]+)?$",
+        value.strip(),
+    )
     if not match:
         return None
     major, minor, patch = map(int, match.groups())

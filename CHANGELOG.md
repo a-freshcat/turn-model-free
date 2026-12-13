@@ -1,5 +1,30 @@
 # 版本变更
 
+## v1.5.9 — 2026-12-13
+
+### 版本号解析容忍预发布/构建后缀，本地开发版不再显示「未知」
+
+面板读本地版本走 `installed_version()` → `release_version()`。后者原先用
+`re.fullmatch` 只认纯三段 `x.y.z`，本机开发版 `VERSION` 里的 `1.5.8-dev1` 直接解析
+成 `None`，于是**明明装好的网关被显示成「未知」**，更新检查也没法判断「是否最新」。
+
+- **`gateway/web_api.py`**：`release_version()` 改为正则 `re.match`，只取前三段数字、
+  忽略 `-dev` `-rc` `-beta` `+build` 等后缀。`1.5.8` / `v1.5.8` / `1.5.8-dev1` /
+  `1.5.8-rc.2` / `1.5.8+build.7` 都解析为 `(1,5,8)`；只有真正无效的版本号
+  （空串、`1.5`、`dev`、`1.5.8-` 等）才返回 `None`。
+
+> 注意：本仓库的 `VERSION` 文件不入库，发布 zip 里也没有它——发行版靠包根
+> `package.json` 识别版本，本来就不受影响。这条修复针对的是**从源码/开发版运行**
+> 时本地 `VERSION` 带后缀的场景。
+
+### 测试
+
+- `gateway/tests/test_web_ui.py` 新增 `ReleaseVersionParseTests`（2 项）：合法/带后缀
+  版本正确解析，非法版本返回 `None`。
+
+验证：网关全量 **387 项通过、15 项跳过**；3 项既有环境相关用例（时区 `test_console`、
+依赖真实插件状态的 `test_bridge_login` / `test_capabilities`）基线即失败，与本版无关。
+
 ## v1.5.8 — 2026-12-13
 
 ### 修复长会话 503 ReadError：统一两层网关请求体上限
