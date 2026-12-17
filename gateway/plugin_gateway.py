@@ -131,7 +131,7 @@ class PluginGateway:
     def headers(self) -> dict[str, str]:
         return {"Authorization": "Bearer " + self.read_key()}
 
-    async def probe(self, *, ensure_bridge: bool = True) -> list[str]:
+    async def probe(self) -> list[str]:
         """探测可用性并缓存模型清单；不可用时抛 PluginGatewayError。"""
         try:
             headers = self.headers()
@@ -144,7 +144,7 @@ class PluginGateway:
         except httpx.HTTPError as exc:
             # 8326 没起时先请桥拉起备用网关，再试一次 —— 否则程序冷启动后
             # 第一次读模型清单必然失败，用户得先手动触发一次对话。
-            if ensure_bridge and await self._ensure_bridge_gateway():
+            if await self._ensure_bridge_gateway():
                 try:
                     async with httpx.AsyncClient(
                             timeout=httpx.Timeout(self.timeout, connect=4),
