@@ -6,7 +6,6 @@ import json
 import logging
 import mimetypes
 import os
-import asyncio
 from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 from typing import Literal
@@ -220,21 +219,9 @@ async def lifespan(app: FastAPI):
     app.state.web = WebManager(app.state.pool,
                                Path(os.environ.get("GATEWAY_ACCOUNTS", str(ROOT / "accounts.json"))),
                                app.state.upstream)
-    async def sync_dsh_models():
-        while True:
-            try:
-                await app.state.web.sync_dsh_models_once()
-            except Exception:
-                logging.getLogger("gateway.models").debug("DSH model sync failed", exc_info=True)
-            await asyncio.sleep(60)
-    task = None
     try:
-        task = asyncio.create_task(sync_dsh_models())
         yield
     finally:
-        if task is not None:
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
         await app.state.upstream.aclose()
 
 
