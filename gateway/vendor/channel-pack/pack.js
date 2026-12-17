@@ -30174,6 +30174,17 @@ var AccountPool = class {
     this.ensureLoaded();
     return this.cache;
   }
+  /** 外部刷新 state.json 后，空候选时重新读取一次持久化快照。 */
+  reloadFromStore() {
+    if (this.store.kind === "memory") return false;
+    const state = this.store.load();
+    if (state === void 0 || !Array.isArray(state.accounts)) return false;
+    this.cache = state.accounts;
+    this.modelCache = state.disabledModels ?? {};
+    this.gatewayEnabledCache = state.gatewayEnabled !== false;
+    this.providerOrderCache = state.providerOrder ?? [];
+    return true;
+  }
   /**
    * 串行化状态文档的落盘，并在**轮到本次时**重新取一次快照。
    *
@@ -30857,7 +30868,7 @@ var AccountPool = class {
    * 在池这一层排除（而非让调用方自己跳过）是必要的：调用方只能拿到
    * 「池认为最优的一个」，无法枚举候选自己去重。
    */
-  async getAvailableAccount(provider, modelId, excludeAccountIds) {
+  async getAvailableAccount(provider, modelId, excludeAccountIds, reloaded = false) {
     const routing = requestRouting.getStore();
     if (!modelId && routing?.provider === provider) modelId = routing.model;
     const candidates = this.readAccounts().filter((a) => a.provider === provider && a.enabled).filter((a) => excludeAccountIds === void 0 || !excludeAccountIds.has(a.id)).filter((a) => {
@@ -30866,7 +30877,12 @@ var AccountPool = class {
       const resetAt = a.modelRateLimits[modelId];
       return resetAt === void 0 || resetAt === 0 || Date.now() >= resetAt;
     });
-    if (candidates.length === 0) return null;
+    if (candidates.length === 0) {
+      if (!reloaded && this.reloadFromStore()) {
+        return this.getAvailableAccount(provider, modelId, excludeAccountIds, true);
+      }
+      return null;
+    }
     const failures = [];
     for (const entry of orderForRequest(provider, candidates)) {
       let resolved;
