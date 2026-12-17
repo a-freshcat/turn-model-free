@@ -1,5 +1,16 @@
 # 版本变更
 
+## v1.6.2 — 2026-12-17
+
+### 修复 TRAE 国内版请求失败（设备标识形态）
+
+- 现象：选择 `trae/deepseek-v4.1-flash-1214` 等 TRAE 模型对话时网关返回 502 `trae: no usable credential; log in first`（`MISSING_CREDENTIAL`），而账号列表显示已登录、有效期正常。
+- 根因：TRAE 国内版上游对官方客户端以外的设备标识形态返回业务码 `4011`（HTTP 200 + SSE `event:error`，正文 "We're sorry, your requests have exceeded the rate limit"）。旧版 `pack.js` 生成的是 32 位十六进制 `device_id` 与 32 位十六进制 `machine_id`；上游要求 `device_id` 为 15 位纯数字、`machine_id` 为 64 位小写十六进制。适配器把 4011 记为模型限流（1 小时），连续失败后所有账号不可选，最终对外抛出「no usable credential」误导信息。
+- 修复：`gateway/vendor/channel-pack/pack.js` 中 `generateDeviceId()` 改为生成 15 位纯数字（首位 1-9），`generateMachineId()` 改为 32 字节随机数的 64 位小写十六进制；新登录账号直接使用新形态。
+- 本地已有账号：`~/.dsh/.credentials.yaml` 中两个 `TRAE_ACCOUNT_*` 的 `device_id`/`machine_id` 已迁移为新形态并刷新令牌，同时清除 `state.json` 中误记的模型限流标记；旧文件已备份（`*.bak-trae-shape-*`、`state.json.bak-trae-reset-*`）。无需重新手机登录。
+- 验证：桌面网关 `http://127.0.0.1:8199/v1/chat/completions` 对 `trae/deepseek-v4.1-flash-1214` 的非流式与 SSE 流式请求均返回 200 且内容正常；`/v1/models` 正常列出 41 个 TRAE 模型；Node 套件仍为 `PASS 51/51`。
+- 既有 `account.refresh` RPC 刷新凭据后保留新的设备形态；`account.resetAll` 在该网关驱动下未实现，需要清限流时先停内层网关再清理 `state.json` 的 `modelRateLimits` 后重启（已在本机执行）。
+
 ## v1.6.1 — 2026-12-17
 
 ### 自包含测试套件：删除依赖外部旧版插件的测试

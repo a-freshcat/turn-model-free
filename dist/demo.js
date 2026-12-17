@@ -20,7 +20,7 @@
  */
 
 const PROVENANCE = {
-  "version": "1.6.1",
+  "version": "1.6.2",
   "sourceSha256": "1b16b564c4d204e1682eebc518684cfaacc0dace00c386791addd13a364f8e9b",
   "ranges": {
     "icons": {

@@ -40017,14 +40017,23 @@ function declaresReasoningOptions(model) {
   return config.options.length > 0;
 }
 function generateMachineId() {
-  const buf = new Uint8Array(16);
+  // TRAE CN accepts the official client's device shape: 64 lowercase hex
+  // characters (32 random bytes). A 32-hex machine id is rejected with 4011.
+  const buf = new Uint8Array(32);
   crypto.getRandomValues(buf);
   return Array.from(buf, (b) => b.toString(16).padStart(2, "0")).join("");
 }
 function generateDeviceId() {
-  const buf = new Uint8Array(16);
+  // TRAE CN official clients send a 15-digit numeric device id. A 32-hex id
+  // triggers business code 4011 ("exceeded the rate limit") on chat calls even
+  // when the same account still has quota. Leading digit is 1-9, rest 0-9.
+  const buf = new Uint32Array(8);
   crypto.getRandomValues(buf);
-  return Array.from(buf, (b) => b.toString(16).padStart(2, "0")).join("");
+  let id = String(1 + (buf[0] % 9));
+  for (let i = 1; i < 15; i += 1) {
+    id += String(buf[i % buf.length] % 10);
+  }
+  return id;
 }
 function deriveRotatingMachineId(baseMachineId, generation) {
   if (!Number.isFinite(generation) || generation <= 0) return baseMachineId;
