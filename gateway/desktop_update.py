@@ -43,7 +43,7 @@ def program_path(relative):
             "antigravity_defaults.json", "requirements.lock", "requirements.txt",
             "launch-desktop.cmd", "launch-web.cmd", "run.ps1", "NOTICE.md",
         }
-    return relative.parts[0] in {"web", ".vendor", "scripts"}
+    return relative.parts[0] in {"web", ".vendor", "scripts", "vendor"}
 
 
 def safe_path(root, relative):

@@ -31,21 +31,15 @@ def _check_health(url: str) -> bool:
         return False
 
 
-def _open_browser(url: str) -> None:
-    if os.name == "nt":
-        os.startfile(url)
-    elif not webbrowser.open(url, new=2):
-        raise OSError("No browser accepted the URL")
-
-
 def ensure_channel_body_limit_patch() -> None:
-    """启动时把内层插件网关的请求体上限对齐到 32 MiB（幂等）。
+    """启动时把内层渠道网关的请求体上限对齐到 32 MiB（幂等）。
 
-    内层 `pack.js`（插件网关 18326）把请求体写死成 16 MiB，而本网关默认 32 MiB。
+    内层 `pack.js` 把请求体默认上限写死为 16 MiB，而本网关默认 32 MiB。
     长会话（大量历史 + 图片）时外层放行、内层先到 16 MiB 就销毁 socket 且不回包，
-    外层只看到连接被 reset，最终表现为 DSH 的 `503 ReadError`。
+    外层只看到连接被 reset，最终表现成 DSH 的 `503 ReadError`。
 
-    这里在启动时对**用户已安装的** `pack.js` 打一次补丁：BODY_LIMIT 改为读
+    这里在启动时对随包分发的 `vendor/channel-pack/pack.js`（或用户通过
+    DSH_PACK_HOME 指定的那份）打一次补丁：BODY_LIMIT 改为读
     `GATEWAY_MAX_REQUEST_BYTES`、默认 32 MiB，超限改为正常回 413。脚本本身幂等，
     已打过就跳过；找不到 node 或 pack.js 时只告警不阻断启动（Python 层的 413
     兜底仍在）。设置 `GATEWAY_SKIP_PACK_PATCH=1` 可显式跳过。
@@ -57,7 +51,7 @@ def ensure_channel_body_limit_patch() -> None:
         return
     node = shutil.which("node")
     if not node:
-        # 没有 node 就跑不了插件登录桥，网关本就会降级；这里不额外报错。
+        # 没有 node 就跑不了渠道登录桥，网关本就会降级；这里不额外报错。
         return
     try:
         # 与登录桥一致：绝不让 node 子进程弹自己的控制台窗口。
@@ -73,6 +67,12 @@ def ensure_channel_body_limit_patch() -> None:
     # 避免每次启动都刷一行噪音。
     if result.returncode == 0 and "已写入" in out:
         print(out, flush=True)
+
+def _open_browser(url: str) -> None:
+    if os.name == "nt":
+        os.startfile(url)
+    elif not webbrowser.open(url, new=2):
+        raise OSError("No browser accepted the URL")
 
 
 API_KEY_FILE = ROOT / ".gateway-api-key"
@@ -285,7 +285,7 @@ def main() -> int:
     if not os.environ.get("GATEWAY_API_KEY"):
         os.environ["GATEWAY_API_KEY"] = _load_or_create_api_key()
 
-    # 把内层插件网关的 16 MiB 请求体上限对齐到 32 MiB（幂等，失败不阻断启动）。
+    # 把内层渠道网关的 16 MiB 请求体上限对齐到 32 MiB（幂等，失败不阻断启动）。
     ensure_channel_body_limit_patch()
 
     # 先探端口，再打印「Mode / 密钥 / 请保持窗口打开」。

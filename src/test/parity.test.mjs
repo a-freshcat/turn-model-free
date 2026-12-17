@@ -21,7 +21,7 @@ function openEveryFold(harness, side, label) {
 }
 
 export default {
-  title: 'Parity · 抄写结果 vs 已安装插件',
+  title: 'Parity · 页面渲染一致性对比',
   tests: [
     {
       name: '默认状态（13 张渠道卡 + 自动签到条）渲染树逐行一致',

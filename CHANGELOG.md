@@ -1,5 +1,48 @@
 # 版本变更
 
+## v1.6.0 — 2026-12-17
+
+### 渠道调整：TRAE 国内版 Lite 回归，Cline 与 LobsterAI 移除
+
+- 已接入渠道更新为 11 个：`codearts`、`buddy`（腾讯 WorkBuddy 国内版）、`workbuddy`（腾讯 WorkBuddy 国际版）、`qoder`、`qodercn`、`trae`（TRAE 国内版 Lite）、`raccoon`、`zcode`、`minimax`、`antigravity`、`gemini_api`。
+- 重新加入 **TRAE 国内版（字节 · api.trae.cn · Lite 套餐）**：使用手机号登录，接入每日签到与积分展示。
+- 移除 **Cline 官方** 与 **有道 LobsterAI** 的渠道卡片、模型与能力入口；其历史本地数据保留不删除，`loomy` 仍保持下线。
+- 控制台、配额看板与模型目录统一按新渠道表展示；`/v1/models` 不再出现被移除渠道与下线渠道的模型。
+
+### WorkBuddy 国内版 / 国际版区分
+
+- 渠道名与提示拆清：`buddy` = 腾讯 WorkBuddy 国内版，`workbuddy` = 腾讯 WorkBuddy 国际版。
+- 国际版支持 DeepSeek 模型目录：`workbuddy/deepseek-v4.1-flash`（免费额度）与 `workbuddy/deepseek-v4.1-flash-sg`（SG 付费积分）；每个渠道的模型启用/禁用独立管理。
+
+### 修复 TRAE 签到状态与幂等领取
+
+- 修复 TRAE 的 `credits.status` 分支原先恒返回 `status:null`：现调用真实签到状态查询 `fetchTraeCheckinStatus`，兼容上游新增的 `did_checked_in` 字段（`checked_in === true || did_checked_in === true`）。
+- `credits.claimAll` 遇到「已经签到 / 已签到 / 已领取」文案时返回 `already-claimed`，重复点击不再报错。
+- 页面区分「今日已签」「今日未签」「当前不可领」与未知，并显示今日积分。
+
+### Qoder 签到状态与账号路由策略
+
+- 网关新增 Qoder / Qoder CN 签到状态查询：读取活动列表中的 `CLAIM_BENEFIT` 活动，区分可领取、已领取与未下发活动（展示原因），不再一律显示「未知」。
+- 新增**账号使用优先**策略（`account.routing`），按渠道可选：
+  - `original`：沿用渠道原有选择规则；
+  - `balanced`：每次对话请求轮换一个可用账号；
+  - `preferred`：优先使用指定已启用账号，不可用时自动回落其他可用账号，恢复后再优先使用。
+- 策略持久化到 `.gateway-routing.json`，请求经内部 `X-TMF-Routing` 头交给本机渠道网关执行；本机号池同步支持均衡与优先调度。
+
+### 渠道运行时自包含随包分发
+
+- `gateway/vendor/channel-pack/`（`pack.js`、`qoder-auth-wasm.wasm` 及许可文件）随仓库与发行包分发；网关默认优先使用随包运行时，无需另装 DSH 插件即可启动渠道登录桥与内部网关。
+- 桌面自动更新白名单包含 `vendor/`，随包运行时随版本更新；账号、密钥与配置仍不进入更新包。
+- 保留 16 MiB → 32 MiB 内层网关请求体上限的启动补丁与版本号后缀解析修复。
+
+### 控制台与文档
+
+- 控制台新增渠道路由对话框（「使用优先」按钮、路由标签）、账号优先级标签、签到状态细化展示与版本号显示。
+- `README.md` 按 v1.6.0 功能重写；`package.json` 描述更新为自包含实现，版本号同步为 `1.6.0`。
+- 清理首页、简介、演示页与代码注释中的来源引用表述；演示页统一命名为「交互演示」。
+- 测试：修正两处随版本演进的用例样例（已重新启用的 `trae` 不再作为「已下线模型」样例；重置时间解析样例改用远期年份，避免日期推移导致断言失效）。网关全量 pytest 390 项通过、15 项跳过。
+
+
 ## v1.5.9 — 2026-12-13
 
 ### 版本号解析容忍预发布/构建后缀，本地开发版不再显示「未知」

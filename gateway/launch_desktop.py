@@ -190,9 +190,6 @@ def main():
     if not os.environ.get("GATEWAY_API_KEY"):
         os.environ["GATEWAY_API_KEY"] = _load_or_create_api_key()
 
-    # 把内层插件网关的 16 MiB 请求体上限对齐到 32 MiB（幂等，失败不阻断启动）。
-    ensure_channel_body_limit_patch()
-
     # 把 Key 与地址打到控制台：客户端接入、/docs 的 Authorize 都要用它。
     #
     # `launch-web.cmd` 那条路径一直有这段输出，桌面端漏了 —— 同样是启动网关，
@@ -200,6 +197,8 @@ def main():
     #
     # 无控制台时（pythonw）print 会静默失败，不影响启动：桌面窗口里同样能看到
     # 并复制这两个值。
+    # 把内层渠道网关的 16 MiB 请求体上限对齐到 32 MiB（幂等，失败不阻断启动）。
+    ensure_channel_body_limit_patch()
     _print_startup_banner(args.port, os.environ["GATEWAY_API_KEY"])
 
     # 端口自愈检测

@@ -11,15 +11,18 @@
 //
 // 本脚本没有 RPC 语义，只有一个职责：把网关拉起来并保持进程存活。退出由父进程
 // （桥）负责——桥退出后这里 stdin 关闭，直接结束。
-import { pathToFileURL } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { existsSync } from 'node:fs'
 import { homedir } from 'node:os'
 import path from 'node:path'
 import { dshRequire, findDshModules } from './dsh_modules.mjs'
 
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+const BUNDLED_PACK = path.join(ROOT, 'vendor', 'channel-pack', 'pack.js')
 const DEFAULT_PACK_HOME = path.join(
   homedir(), '.dsh', 'profiles', 'desktop', 'node_modules', 'dsh-our-free-model')
-const DSH_HOME = process.env.DSH_PACK_HOME || DEFAULT_PACK_HOME
+// 默认使用随包分发的渠道运行时；显式设置 DSH_PACK_HOME / DSH_PACK_PATCHED 时以外部路径为准。
+const DSH_HOME = process.env.DSH_PACK_HOME || (existsSync(BUNDLED_PACK) ? ROOT : DEFAULT_PACK_HOME)
 const PACK = process.env.DSH_PACK_PATCHED || path.join(DSH_HOME, 'vendor', 'channel-pack', 'pack.js')
 const PORT = process.env.DSH_OPENAI_GATEWAY_PORT || '18326'
 

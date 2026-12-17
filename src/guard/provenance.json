@@ -1,10 +1,10 @@
 {
   "source": "vendor/upstream/tencent-gate-guard.js",
-  "upstreamOrigin": "dsh-our-free-model@2.5.4 vendor/channel-pack/pack.js（抽取件）",
+  "baseline": "vendor/upstream/tencent-gate-guard.js",
   "sourceSha256": "49f8b73315e35624d14e7cbae74193d03877d2a0f68b115d6297a4c38465636d",
   "sourceBytes": 20649,
-  "mergedBytes": 22301,
-  "mergedSha256": "df87bc4d7f2c245558d7a6f0fe8ddfb7e8089ef456a97bc4ac82a5a80cce2935",
+  "mergedBytes": 22049,
+  "mergedSha256": "0c9cd7a95f44be7212d1248c86a25e0ac35d7f4f5957c57cb173be29bf9f690b",
   "packageVersion": "2.5.4",
   "installPackSha256": "9b6d430a51bd047534bba4608024a5e571e277fa8b9534cb143f0db119b544cc",
   "rules": 12,
@@ -12,7 +12,7 @@
   "rewrites": [
     {
       "what": "readFileSync / homedir / join 三个宿主名字改为模块级可变绑定",
-      "why": "原文靠 pack.js 顶部的 node:fs / node:os / node:path 导入；移植后需要由宿主注入，否则无 fs 环境会抛错（原文的 catch 会退回内置表，行为不变）",
+      "why": "基线依赖宿主提供的 node:fs / node:os / node:path；由 bindTencentGateEnv 注入，无 fs 环境抛错时由内置 catch 退回内置表，行为不变",
       "bodyUnchanged": true
     }
   ]

@@ -224,7 +224,7 @@ def test_model_catalog_deduplicates_and_caches_polling():
         calls=[]
         async def probe():
             calls.append(1)
-            return ['codearts/chat','codearts/chat','antigravity/local','trae/retired','unknown/hidden']
+            return ['codearts/chat','codearts/chat','antigravity/local','loomy/retired','unknown/hidden']
         plugin=SimpleNamespace(probe=probe)
         expected=['antigravity/local','codearts/chat']
         assert await available_models(pool,plugin)==expected

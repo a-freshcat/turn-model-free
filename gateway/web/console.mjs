@@ -36,17 +36,16 @@ const CHANNELS = {
   workbuddy:   { label: 'WorkBuddy', icon: 'workbuddy.png', note: '国际', hint: '腾讯 · workbuddy.ai（国际版端点，独立账号与积分体系）' },
   qoder:       { label: '阿里 Qoder', icon: 'qoder.png', hint: '阿里 · qoder.com' },
   qodercn:     { label: '阿里 Qoder CN', icon: 'qodercn.png', hint: '阿里 · qoder.com.cn' },
-  cline:       { label: 'Cline 官方', icon: 'cline.png', hint: 'Cline 官方端点' },
+  trae:        { label: 'TRAE 国内版', icon: null, note: 'Lite', hint: '字节 · api.trae.cn · TRAE 国内版 Lite 套餐（手机号登录，每日签到）' },
   raccoon:     { label: '商汤 Raccoon', icon: 'raccoon.png', hint: '商汤 · Raccoon' },
   zcode:       { label: '智谱 ZCode', icon: 'zcode.png', hint: '智谱 · bigmodel.cn / z.ai' },
   minimax:     { label: 'MiniMax Code', icon: null, hint: 'MiniMax · Code，设备码 + PKCE' },
-  lobsterai:   { label: '有道 LobsterAI', icon: null, hint: '有道 · LobsterAI' },
 }
 
-// 已下线的渠道：插件包里仍然认得这两个 id，但它们的登录与模型早已不可用，
-// 页面不再给入口。列在这里是为了在数据里遇到它们时能说清「为什么看不见」，
-// 而不是默默渲染出一张点不通的卡片。
-const RETIRED_CHANNELS = new Set(['trae', 'loomy'])
+// 已下线/已移除的渠道：插件包里仍然认得这些 id，但网关不再给入口，
+// 列在这里是为了在数据里遇到它们时能过滤掉，而不是渲染出一张点不通的卡片。
+// 2026-12-17: trae 重新加入；cline / lobsterai 移除；loomy 仍下线。
+const RETIRED_CHANNELS = new Set(['loomy', 'cline', 'lobsterai'])
 
 const $ = id => document.getElementById(id)
 const nativeWindow = new URLSearchParams(location.search).get('desktop') === '1'
@@ -158,6 +157,7 @@ function countdownClass(ms) {
 /* ---------------------------------------------------------------- 数据 */
 let model = { accounts: [], models: [], api_base: '', api_key: '', statuses: {}, protection: null }
 let filterText = ''
+let routing = {}
 let modelFilterText = ''
 let currentView = 'pool'
 const dismissedDue = new Set()
@@ -334,6 +334,9 @@ function renderRoster() {
   }
 
   const rows = visible.map(account => {
+    const rule = routing[account.provider]
+    const priority = rule?.mode === 'balanced' ? '均衡轮流'
+      : rule?.accountId === account.id ? '优先使用' : ''
     const meta = CHANNELS[account.provider] || { label: account.provider || '未知渠道', icon: null }
     const state = stateOf(account)
     const enabled = account.enabled !== false
@@ -408,18 +411,33 @@ function renderRoster() {
           </div>`)
         }
         // 签到态单独一行：它是「今天能不能领」的判据，不是余额的一部分。
-        // 三种情况必须分开写 —— 已签 / 未签 / 该渠道没有状态端点（未知）。
+        // 四种情况必须分开写 —— 已签 / 未签 / 不可领 / 该渠道没有状态端点（未知）。
+        //
+        // 「不可领」（`blocked`）与「未签」不能合并：未签是点一下就能解决，
+        // 不可领是上游根本没给这个账号下发活动，再点多少次都是「当前没有可领取
+        // 的活动」。把它渲染成「未签」等于骗用户去点一个必然失败的按钮。
         if (account.canClaim) {
           const checkin = account.checkin
           const text = !checkin || (checkin.known === false)
             ? '状态未知'
-            : (checkin.checkedIn ? (checkin.credit > 0 ? `今日已签 +${checkin.credit}` : '今日已签') : '今日未签')
+            : (checkin.blocked
+              ? '当前不可领'
+              : (checkin.checkedIn
+                ? (checkin.credit > 0 ? `今日已签 +${checkin.credit}` : '今日已签')
+                : '今日未签'))
           const tone = !checkin || checkin.known === false ? 'muted'
-            : (checkin.checkedIn ? 'muted' : 'pending')
+            : (checkin.blocked || checkin.checkedIn ? 'muted' : 'pending')
+          const hint = checkin?.blocked && checkin.note ? ` title="${esc(checkin.note)}"` : ''
           lines.push(`<div class="pool note-line">
             <span class="pool-name">签到</span>
-            <span class="note-text ${tone}">${esc(text)}</span>
+            <span class="note-text ${tone}"${hint}>${esc(text)}</span>
           </div>`)
+          if (checkin?.blocked && checkin.note) {
+            lines.push(`<div class="pool note-line">
+              <span class="pool-name">原因</span>
+              <span class="note-text muted" title="${esc(checkin.note)}">${esc(checkin.note)}</span>
+            </div>`)
+          }
         }
       } else {
         lines.push(`<div class="pool">
@@ -466,6 +484,7 @@ function renderRoster() {
           <div class="acct-name" title="${esc(account.name || account.id)}">${esc(account.name || account.id)}</div>
           <div class="acct-tags">
             ${channelTag}
+            ${priority ? `<span class="tag routing">${priority}</span>` : ''}
             <span class="tag"><span class="mono">${esc(shortId(account.id))}</span></span>
             <span class="tag">${esc(driverTag)}</span>
           </div>
@@ -1158,14 +1177,19 @@ async function loadInner({ cold, credits }) {
     ])
 
     const updateResult = stateReply?.desktop_update_result
-    if (nativeWindow && updateResult && !updateStatus.textContent) {
+    if (nativeWindow && !updateStatus.textContent) {
       const messages = {
-        success: `已升级至 v${updateResult.version}`,
+        success: `已升级至 v${updateResult?.version}`,
         rolled_back: '上次升级失败，已恢复原版本',
         failed: '上次升级未完成',
         repair_required: '上次升级未能恢复，请查看本机升级备份',
       }
-      updateStatus.textContent = messages[updateResult.status] || ''
+      const version = stateReply?.current_version
+      if (version && (!updateResult || (updateResult.status === 'success' && updateResult.version !== version))) {
+        updateStatus.textContent = `当前版本 v${version}`
+      } else {
+        updateStatus.textContent = messages[updateResult?.status] || ''
+      }
     }
 
     const stateById = new Map()
@@ -1199,6 +1223,7 @@ async function loadInner({ cold, credits }) {
 
     if (cold) {
       const statusReply = await rpc('provider.status').catch(() => null)
+      if (statusReply?.value) routing = statusReply.value.routing || {}
       model.statuses = statusReply?.value?.statuses || {}
 
       // 插件渠道的账号不在 /ui/quota 里（那是本机 OAuth 目录）。它们由插件持有：
@@ -1247,11 +1272,17 @@ async function loadInner({ cold, credits }) {
             if (!row?.accountId) continue
             // `status` 是 pack.js 解析好的形状：可能为 null（该渠道没这个端点），
             // null 与「今天没签」是两件事，不能合并。
+            //
+            // `actionRequired` + `note` 是 Qoder 系特有的补充（见
+            // `web_api.qoder_checkin_status`）：上游没给这个账号下发领取活动时，
+            // 报的是「不可领」而不是「未签」——后者会让用户以为点一下就能领。
             const status = row.status || null
             checkinById.set(row.accountId, {
               known: status !== null,
               checkedIn: status ? status.todayCheckedIn === true : false,
               credit: status ? Number(status.todayCredit || 0) : 0,
+              blocked: status ? status.actionRequired === true : false,
+              note: status && typeof status.note === 'string' ? status.note : '',
               at: lastCheckinAt,
             })
           }
@@ -1512,7 +1543,7 @@ $('claim-all').addEventListener('click', async event => {
       && status?.capabilities?.claim === true
   })
   if (!providers.length) {
-    window.alert('当前已接入的渠道里没有支持领取积分的。\n（Raccoon、WorkBuddy、Cline 的后端没有签到接口。）')
+    window.alert('当前已接入的渠道里没有支持领取积分的。\n（Raccoon、WorkBuddy 的后端没有签到接口。）')
     return
   }
   claiming = 'all'
@@ -1558,6 +1589,66 @@ $('probe-all').addEventListener('click', async event => {
   }
   btn.disabled = false
   window.alert(results.length ? results.join('\n') : '号池里没有账号')
+})
+
+function showRoutingMode() {
+  const mode = $('routing-mode').value
+  $('routing-choice').hidden = mode !== 'preferred'
+  $('routing-save').disabled = mode === 'preferred' && !$('routing-account').value
+  $('routing-help').textContent = {
+    original: '沿用该渠道原有的账号选择规则。',
+    balanced: '每次对话请求轮换一个可用账号。不同请求的额度消耗可能不同。',
+    preferred: $('routing-account').value
+      ? '优先账号不可用时自动选择其他可用账号，恢复后重新优先使用。'
+      : '请先启用该渠道的账号，再设置优先使用。',
+  }[mode]
+}
+
+function showRoutingProvider() {
+  const provider = $('routing-provider').value
+  const rule = routing[provider]
+  const choices = model.accounts.filter(a => a.provider === provider && a.enabled !== false && a.status !== 'reauth')
+  const select = $('routing-account')
+  select.replaceChildren(...choices.map(a => new Option(
+    (a.name || a.id) + ' · ' + shortId(a.id), a.id,
+  )))
+  if (choices.some(a => a.id === rule?.accountId)) select.value = rule.accountId
+  $('routing-mode').value = rule?.mode || 'original'
+  showRoutingMode()
+  if (rule?.mode === 'preferred' && select.value !== rule.accountId) {
+    $('routing-help').textContent = '原优先账号已不可用。请选择其他账号并保存，或切换策略。'
+  }
+}
+
+$('routing-open').addEventListener('click', () => {
+  const providers = [...new Set(model.accounts.map(a => a.provider))]
+  if (!providers.length) return window.alert('请先添加账号。')
+  const select = $('routing-provider')
+  select.replaceChildren(...providers.map(id => new Option(CHANNELS[id]?.label || id, id)))
+  showRoutingProvider()
+  $('routing-dialog').showModal()
+})
+$('routing-provider').addEventListener('change', showRoutingProvider)
+$('routing-mode').addEventListener('change', showRoutingMode)
+$('routing-account').addEventListener('change', showRoutingMode)
+$('routing-cancel').addEventListener('click', () => $('routing-dialog').close())
+$('routing-form').addEventListener('submit', async event => {
+  event.preventDefault()
+  const provider = $('routing-provider').value
+  const mode = $('routing-mode').value
+  const accountId = mode === 'preferred' ? $('routing-account').value : undefined
+  const form = event.currentTarget
+  for (const el of form.elements) el.disabled = true
+  try {
+    const reply = await rpc('account.routing', { provider, mode, accountId })
+    routing[provider] = reply.value
+    $('routing-dialog').close()
+    renderRoster()
+  } catch (error) {
+    $('routing-help').textContent = error.message
+  } finally {
+    for (const el of form.elements) el.disabled = false
+  }
 })
 
 $('filter').addEventListener('input', event => {

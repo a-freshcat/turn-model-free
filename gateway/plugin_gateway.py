@@ -1,22 +1,21 @@
-"""DSH 插件自带的 OpenAI 兼容网关（channel-pack 的 openai-gateway）。
+"""随包分发的渠道运行时（channel-pack）内置 OpenAI 兼容网关的本地适配。
 
-为什么要用它而不是自己实现 12 家的推理协议
-------------------------------------------
-`dsh-our-free-model` 的 channel-pack 除了登录，还内置了一个 OpenAI 兼容网关：
-它已经实现了 13 家渠道的请求构造、模型目录、限流与重试。网关若自己再实现一遍，
-等于把同一份协议维护两遍，并且从此要跟着厂商改两次。
-
-所以这里只做**发现 + 代理**：
+为什么复用渠道运行时的推理网关
+------------------------------
+随包分发的 channel-pack 除登录、账号与积分管理外，还内置了一个 OpenAI 兼容网关：
+它已经实现了各渠道的请求构造、模型目录、限流、重试与账号优先路由。
+所以 Python 网关这里只做**发现 + 代理 + 本机路由策略注入**：
   - 密钥来自 `<dsh_home>/openai-gateway/api-key`（插件自己生成，43 字符 base64url）；
   - 地址默认 `127.0.0.1:8326`，可用 `DSH_OPENAI_GATEWAY_PORT` 覆盖；
-  - 探不到就明确说「插件网关没在运行」，不假装成功。
+  - 探不到就明确说「渠道网关没在运行」，不假装成功。
 
-这样 12 家渠道的账号、凭据、模型与对话全部由插件负责，网关只提供 Antigravity
-的原生实现和统一入口。
+渠道账号、凭据、模型与对话由随包分发的渠道运行时负责，网关统一提供 Antigravity
+与 Gemini API Key 的原生实现以及对外统一入口。
 """
 
 from __future__ import annotations
 
+import json
 import os
 import re
 from pathlib import Path
@@ -61,6 +60,8 @@ class PluginGateway:
         self._key = key or os.environ.get("DSH_OPENAI_GATEWAY_API_KEY") or None
         self.timeout = timeout
         self._bridge = bridge
+        self.routing = {}
+        self._bridge_active = False
         self._models: list[str] | None = None
 
     async def _ensure_bridge_gateway(self) -> bool:
@@ -86,6 +87,7 @@ class PluginGateway:
             return False
         self.host = str(address.get("host") or self.host)
         self.port = int(address["port"])
+        self._bridge_active = True
         api_key = info.get("apiKey")
         if isinstance(api_key, str) and api_key.strip():
             self._key = api_key.strip()
@@ -188,12 +190,18 @@ class PluginGateway:
         返回**未读取的 httpx 响应**：调用方自己决定是流式转发还是整体读取，
         这样流式语义（尤其是 SSE 的逐帧转发）不被这里吞掉。
         """
+        policy = self.routing.get(self.provider_of(body.get("model", "")))
+        if policy and not self._bridge_active and not await self._ensure_bridge_gateway():
+            raise PluginGatewayError("无法启动支持账号优先设置的本机插件网关，请检查号池连接。")
         client = httpx.AsyncClient(timeout=httpx.Timeout(self.timeout + 240, connect=5),
                                    trust_env=False)
         try:
             for attempt in range(2):
                 headers = {**self.headers(), "Content-Type": "application/json",
                            "Accept": "text/event-stream" if stream else "application/json"}
+                if policy:
+                    # Only the managed local gateway consumes this header.
+                    headers["X-TMF-Routing"] = json.dumps(policy, ensure_ascii=True)
                 request = client.build_request("POST", self.base_url + "/v1/chat/completions",
                                                headers=headers, json=body)
                 try:

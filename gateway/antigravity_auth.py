@@ -1,6 +1,6 @@
 """Antigravity OAuth and account discovery, independent of the channel UI.
 
-Protocol references: CLIProxyAPI internal/auth/antigravity and sdk/auth.
+Protocol implementation: native OAuth / PKCE flow for Google's installed-app clients.
 Google PKCE/state rules follow the official installed-app OAuth specification.
 """
 

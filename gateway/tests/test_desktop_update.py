@@ -25,7 +25,8 @@ class DesktopUpdateTests(unittest.TestCase):
                              "accounts.json", ".gateway-api-key", "vendor/channel-pack/pack.js"):
                     archive.writestr(prefix + "gateway/" + name, "new")
             destination, files = stage_install(stage, archive_name, install, "1.5.6")
-            self.assertEqual(set(files), {"launch_desktop.py", "main.py", "web/console.html", "VERSION"})
+            # 程序文件里的随包渠道运行时（vendor/）属于应用本身，应随更新一起安装；账号与密钥仍被排除。
+            self.assertEqual(set(files), {"launch_desktop.py", "main.py", "web/console.html", "vendor/channel-pack/pack.js", "VERSION"})
 
             def reject_startup():
                 self.assertEqual((install / "VERSION").read_text().strip(), "1.5.6")
@@ -35,5 +36,6 @@ class DesktopUpdateTests(unittest.TestCase):
                 apply_install(stage, destination, files, reject_startup)
             self.assertEqual((install / "VERSION").read_text().strip(), "1.5.5")
             self.assertFalse((install / "main.py").exists())
+            self.assertFalse((install / "vendor/channel-pack/pack.js").exists())
             for name in ("accounts.json", ".gateway-api-key", "launch_desktop.py"):
                 self.assertEqual((install / name).read_text(), "existing")

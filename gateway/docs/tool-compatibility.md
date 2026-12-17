@@ -23,6 +23,6 @@ Gemini 的工具历史还可能带有上游返回的 thoughtSignature。客户�
 
 ## 来源与验证
 
-工具 Schema 与请求结构参考 [CLIProxyAPI 请求实现](https://github.com/router-for-me/CLIProxyAPI/blob/c2f402b45643f0740d70b9010fd7d8d0aab7ef65/internal/runtime/executor/antigravity_executor_request.go) 和 [Schema 适配实现](https://github.com/router-for-me/CLIProxyAPI/blob/c2f402b45643f0740d70b9010fd7d8d0aab7ef65/internal/util/gemini_schema.go)。Python 转换器与签名缓存为本项目实现。
+工具 Schema 与请求结构按 Gemini / Antigravity 原生协议实现；Python 转换器与签名缓存均为本项目代码。
 
 使用合成工具声明和合成的 imagegen 加载历史，在 gemini-3.8-flash-high 上复现了 Schema 400 和缺签名 400。修复后，经本机真实 API 的 JSON 与 SSE 均返回 200，SSE 正常 [DONE]，账号失败计数保持 0。没有执行真实工具或生成图片。

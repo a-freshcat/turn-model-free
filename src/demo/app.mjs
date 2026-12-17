@@ -151,7 +151,7 @@ export function start(document, React, ReactDOM) {
 
   document.body.toggleAttribute('data-ds-dark-theme', state.dark)
   if (buildNode !== null) {
-    buildNode.textContent = `plugin v${PROVENANCE.version} · client.js ${PROVENANCE.sourceSha256.slice(0, 12)}…`
+    buildNode.textContent = `v${PROVENANCE.version} · demo build ${PROVENANCE.sourceSha256.slice(0, 12)}…`
   }
 
   const controls = document.getElementById('controls')

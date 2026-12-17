@@ -34,15 +34,21 @@ from protection import DispatchProtection, ProtectionBlocked
 import desktop_update
 
 router = APIRouter()
-# 已接入的渠道。`trae`（字节）与 `loomy`（讯飞）已下线：插件包里仍认得这两个
-# id，但登录与模型都不再可用，留在这里只会让渠道页出现点不通的条目。
+# 已接入的渠道。
+#
+# 2026-12-17 渠道调整：
+# - `cline`、`lobsterai` 已从渠道列表移除（不再出现在 /v1/models、provider.status
+#   与页面入口里；历史账号/凭据仍留在插件侧，不删除数据）。
+# - `trae`（字节 · TRAE 国内版 Lite 套餐）重新加入：插件包里有完整的登录、模型
+#   与签到实现（见 vendor/channel-pack/pack.js 的 TRAE 产品定义与 fetchTraeCheckinStatus）。
+# - `loomy`（讯飞）仍下线。
 #
 # `gemini_api` 是本机渠道：Google Generative Language 的官方 API Key，凭据与
 # 出站都在本进程，和插件里的 `gemini`（网页 Cookie 逆向）完全是两回事。它必须
 # 出现在 CHANNELS 里，否则 `/v1/models` 会把它过滤掉、渠道页也没有入口。
-CHANNELS = ("codearts", "buddy", "workbuddy", "lobsterai", "qoder", "qodercn",
-            "cline", "raccoon", "zcode", "minimax", "antigravity", "gemini_api")
-RETIRED_CHANNELS = ("trae", "loomy")
+CHANNELS = ("codearts", "buddy", "workbuddy", "qoder", "qodercn", "trae",
+            "raccoon", "zcode", "minimax", "antigravity", "gemini_api")
+RETIRED_CHANNELS = ("loomy",)
 # 本机持有的渠道（凭据在本进程，不转发给 pack.js）。写成集合而不是散落的
 # `!= "antigravity"` 判断：新增一个本机渠道时，漏改一处就会让它被当成插件渠道
 # 去调 bridge，页面表现为「账号消失了」或「操作失败」。
@@ -292,18 +298,32 @@ def channel_capabilities(channel: str) -> dict:
     }
 
 
-# pack.js `credits.status` 有分支的渠道。qoder 系、raccoon 没有独立状态
-# 端点，调用会得到 `unsupported provider`，所以不声明。
+# pack.js `credits.status` 有分支的渠道。raccoon 没有独立状态端点，调用会
+# 得到 `unsupported provider`，所以不声明。
+#
+# qoder 系**也不走那条分支**（会拿到 404 → status null），但网关自己算得出它
+# 的签到状态（见 `WebManager.qoder_checkin_status`），所以它们仍然要出现在这里：
+# 这张表决定前端**要不要发**那次查询，而不是查询由谁实现。
 _PLUGIN_CREDIT_STATUS = frozenset({
-    "codearts", "buddy", "workbuddy", "lobsterai", "trae", "cline", "minimax",
+    "codearts", "buddy", "workbuddy", "trae", "minimax", "qoder", "qodercn",
 })
 
-# pack.js `credits.claimAll` 有签到实现的渠道。cline / workbuddy / raccoon 明确
+# pack.js `credits.claimAll` 有签到实现的渠道。workbuddy / raccoon 明确
 # 返回「后端没有签到接口」，不声明。
 _PLUGIN_CLAIM = frozenset({
-    "codearts", "buddy", "lobsterai", "qoder", "qodercn", "trae",
-    "minimax",
+    "codearts", "buddy", "qoder", "qodercn", "trae", "minimax",
 })
+
+# Qoder 系两家。它们的签到判据与其它渠道**不同**：不是「签到状态端点回
+# checked_in」，而是 `campaigns` 里有没有 `CLAIM_BENEFIT` 活动。见
+# `WebManager.qoder_checkin_status`。
+_QODER_CHANNELS = frozenset({"qoder", "qodercn"})
+
+# Qoder 的活动列表端点（与 pack.js `QODER_CAMPAIGNS_PATH` 同值）。
+# 这里在网关侧重算而不复用插件，是因为 pack.js 对 Qoder 没有 `credits.status`
+# 分支——转发过去只会拿到一句 `unsupported provider`。
+_QODER_CAMPAIGNS_PATH = "/sash/api/v1/me/campaigns"
+_QODER_CREDITS_TIMEOUT = 15.0
 
 
 def failure(message: str, status: int = 400):
@@ -543,6 +563,21 @@ class WebManager:
         self.bridged: dict[str, dict] = {}
         # 12 家的账号、凭据、模型与对话都由插件负责；这里只发现并代理。
         self.plugin = PluginGateway(bridge=self.bridge)
+        self.routing_path = path.parent / ".gateway-routing.json"
+        if self.routing_path.is_file():
+            try:
+                saved = json.loads(self.routing_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                saved = {}
+            if isinstance(saved, dict):
+                for channel, rule in saved.items():
+                    if channel not in CHANNELS or not isinstance(rule, dict):
+                        continue
+                    if rule.get("mode") == "balanced":
+                        pool.routing[channel] = {"mode": "balanced"}
+                    elif rule.get("mode") == "preferred" and isinstance(rule.get("accountId"), str):
+                        pool.routing[channel] = {"mode": "preferred", "accountId": rule["accountId"]}
+        self.plugin.routing = pool.routing
         self._balance_cache: dict[str, tuple[float, dict]] = {}
         # 调用保护必须是**号池正在用的那一个**，否则「上游拒绝 → 暂停」只写进
         # 一个没人读的实例：页面上看不到暂停，号池也照样换下一个号继续打。
@@ -797,6 +832,31 @@ class WebManager:
         return [row for row in (value or {}).get("accounts") or []
                 if isinstance(row, dict) and row.get("id")]
 
+    async def qoder_checkin_status(self, provider: str) -> dict:
+        """Qoder 系的签到状态。
+
+        为什么不转发插件的 `credits.status`：pack.js 对 Qoder 走默认
+        `fetchCheckinStatus`，而它打的是 `CHECKIN_ACTIVITY_STATUS_PATH`
+        （`/v2/billing/meter/checkin-activity-status`，Buddy 系端点）。Qoder 上
+        该路径 404，于是每个账号都回 `status: null`，页面永远显示「未知」。
+
+        Qoder 的真实判据在 `claimQoderDailyCheckin` 里：看
+        `/sash/api/v1/me/campaigns` 有没有 `actionType == "CLAIM_BENEFIT"`
+        的活动。桥接进程有凭据库访问权，由它按同一判据算（见
+        `scripts/pack_bridge.mjs` 的 `qoder.checkinStatus`）。
+
+        失败一律回空表而不是抛错：签到状态是冷数据里最便宜的一项，它挂了不该
+        让整次刷新失败——页面拿不到就显示「未知」，与以前一样。
+        """
+        try:
+            value = await self.bridge.call("qoder.checkinStatus", {"provider": provider},
+                                          attempts=1)
+        except BridgeError:
+            return {"accounts": []}
+        rows = [row for row in (value or {}).get("accounts") or []
+                if isinstance(row, dict) and row.get("accountId")]
+        return {"accounts": rows}
+
     async def _plugin_owner(self, account_id: str) -> str | None:
         """这个 id 属于插件里的哪个渠道；不在插件里返回 None。
 
@@ -1003,6 +1063,28 @@ class WebManager:
                     for meta in [next((r.get("model_details", {}).get(r["models"][alias], {})
                                       for r in matches if r.get("model_details", {}).get(r["models"][alias])), {})]]
 
+        if method == "account.routing":
+            mode = payload.get("mode")
+            if provider is None or mode not in ("original", "balanced", "preferred"):
+                raise ValueError("请选择渠道和使用策略")
+            rule = {"mode": mode}
+            if mode == "preferred":
+                choices = selected
+                if provider not in LOCAL_CHANNELS and not any(row["id"] == account_id for row in selected):
+                    choices = await self.plugin_accounts(provider)
+                if not any(row["id"] == account_id and row["enabled"] for row in choices):
+                    raise ValueError("请选择该渠道已启用的账号")
+                rule["accountId"] = account_id
+            async with self.lock:
+                updated = dict(self.pool.routing)
+                if mode == "original":
+                    updated.pop(provider, None)
+                else:
+                    updated[provider] = rule
+                self._write(updated, self.routing_path)
+                self.pool.routing.clear()
+                self.pool.routing.update(updated)
+            return rule
         if method == "provider.status":
             statuses = {
                 channel: {
@@ -1038,7 +1120,7 @@ class WebManager:
                     if models:
                         statuses[channel]["models"] = {"total": len(models),
                                                        "disabled": 0}
-            return {"statuses": statuses}
+            return {"statuses": statuses, "routing": dict(self.pool.routing)}
         if method == "account.list":
             merged = [{k: v for k, v in r.items() if k not in {"models", "disabled_models", "model_details"}}
                       for r in selected]
@@ -1060,6 +1142,18 @@ class WebManager:
             # 回 `unsupported provider`，这里当「没有可展示的状态」处理，不报错。
             if provider is None or provider in LOCAL_CHANNELS:
                 return {"accounts": []}
+            if provider in _QODER_CHANNELS:
+                # Qoder 系**没有** `credits.status` 分支：pack.js 的
+                # `collectCreditsStatus` 默认实现打的是 `CHECKIN_ACTIVITY_STATUS_PATH`
+                # （`/v2/billing/meter/checkin-activity-status`，那是 Buddy 系的端点），
+                # Qoder 上它是 404，于是每个账号都回 `status: null`，页面永远显示
+                # 「未知」。而 Qoder 的签到判据本来就不是「签到状态」，是
+                # `campaigns` 里有没有 `actionType == "CLAIM_BENEFIT"` 的活动
+                # ——`claimQoderDailyCheckin` 用的正是这个判据。
+                #
+                # 所以这里必须自己算一遍，形状对齐 pack.js 的 CheckinStatus，
+                # 前端 `checkinById` 才能照常消费。
+                return await self.qoder_checkin_status(provider)
             try:
                 value = await self.bridge.call("credits.status", {"provider": provider})
             except BridgeError:
@@ -1418,7 +1512,9 @@ async def state(request: Request):
                                     if row["driver"] == "antigravity" else None}
     raw_key = getattr(request.app.state, "api_key", b"")
     api_key = raw_key.decode("ascii", errors="ignore") if isinstance(raw_key, bytes) else str(raw_key)
+    version = installed_version()
     return JSONResponse({"ok": True, "demo": manager.demo, "persisted": not manager.demo,
+                         "current_version": ".".join(map(str, version)) if version else None,
                          "desktop_update_result": desktop_update_result(),
                          "api_base": str(request.base_url).rstrip("/") + "/v1",
                          "api_key": api_key,

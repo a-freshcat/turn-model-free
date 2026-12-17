@@ -1,10 +1,8 @@
 /* turn-model-free 控制台样式
  *
- * 设计语言：纸感米白 / 靛蓝单主色 / 细描边小按钮 / 高呼吸感。
- * 与原先逐字节抄自 dsh-our-free-model 的渠道卡片界面完全无关：
- * 那份 demo.css 仍然保留在 web/vendor/ 里作为参考原件，但不再被本页引用。
- *
- * 令牌集中在 :root，夜间模式只换令牌值，不改结构选择器。
+ * 设计语言：纸感米白 / 玫瑰棕主色 / 细描边小按钮 / 高呼吸感。
+ * 全部样式为本页独立实现，令牌集中在 :root；夜间模式只换令牌值，
+ * 不改结构选择器。
  */
 
 :root {
@@ -156,6 +154,23 @@ html, body {
 .main-title { font-size: 15px; font-weight: 600; letter-spacing: -.1px; }
 .main-title-note { font-size: 11.5px; color: var(--ink-3); padding-left: 2px; }
 .main-head-spacer { flex: 1; }
+#routing-dialog {
+  width: min(390px, 92vw); margin: auto; padding: 24px;
+  color: var(--ink); background: var(--surface); border: 1px solid var(--line);
+  border-radius: var(--r-md); box-shadow: 0 16px 64px #261c2426;
+}
+#routing-dialog::backdrop { background: #221c244d; }
+#routing-form { display: grid; gap: 15px; }
+#routing-form h2 { margin: 0; font-size: 17px; }
+#routing-form label { min-width: 0; color: var(--ink-2); font-size: 13px; }
+#routing-form select {
+  display: block; width: 100%; padding: 9px; margin-top: 6px; font: inherit;
+  background: var(--surface-alt); color: var(--ink); border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+}
+#routing-help { margin: 0; font-size: 12px; line-height: 1.6; color: var(--ink-2); }
+.routing-actions { display: flex; justify-content: flex-end; gap: 8px; }
+.tag.routing { color: var(--accent-deep); border-color: var(--accent-edge); }
 
 .btn {
   display: inline-flex; align-items: center; gap: 6px;

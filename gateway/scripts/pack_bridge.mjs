@@ -1,10 +1,9 @@
-// Node 登录桥：把 dsh-our-free-model 的 channel-pack 暴露成 stdio JSON-RPC。
+// Node 登录桥：把随包分发的 channel-pack 暴露成 stdio JSON-RPC。
 //
-// 为什么是子进程而不是重写：
-//   12 家渠道的登录是 pack.js 里约 2000 行实测可用的实现（厂商端点、PKCE、
-//   DPoP、二维码页、轮询节奏都在里面）。用 Python 重写等于把这份代码抄一遍，
-//   并且从此要跟着厂商改两次。这里只做**转发**：Python 侧发 JSON，桥接进程
-//   调 pack.js 自己的 RPC，原样返回。
+// 为什么是子进程：
+//   各渠道的登录、账号、积分与签到逻辑由 gateway/vendor/channel-pack/pack.js 统一实现
+//   （厂商端点、PKCE、DPoP、二维码页、轮询节奏都在里面）。Python 侧只做**转发**：
+//   发 JSON，桥接进程调 pack.js 自己的 RPC，原样返回。
 //
 // 协议（行分隔 JSON，双向）：
 //   请求  {"id":"1","method":"account.create","payload":{"provider":"buddy"}}
@@ -12,7 +11,7 @@
 //         {"id":"1","ok":false,"error":{"message":"..."}}
 //   就绪  {"ready":true,"channels":[...],"pack":{...}}
 //
-// pack.js 装在用户目录下，是已安装插件的产物。本进程只读它，不改任何文件；
+// pack.js 随网关包分发（gateway/vendor/channel-pack/），也可用 DSH_PACK_HOME 指定。本进程只读它，不改任何文件；
 // 裸包名 @deepseek-ai/* 通过 pack_loader.mjs 的解析钩子指向 DSH app 自带实现。
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { existsSync, readFileSync } from 'node:fs'
@@ -24,10 +23,13 @@ import readline from 'node:readline'
 import { spawn } from 'node:child_process'
 import { dshRequire, findDshModules } from './dsh_modules.mjs'
 
-// 插件装在用户目录下。默认路径由 DSH_HOME 推出，不写死任何人的绝对路径。
+// 默认使用随包分发的运行时；若外部安装了旧版插件，可用 DSH_PACK_HOME 覆盖。不写死任何人的绝对路径。
+const BRIDGE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+const BUNDLED_PACK = path.join(BRIDGE_ROOT, 'vendor', 'channel-pack', 'pack.js')
 const DEFAULT_PACK_HOME = path.join(
   homedir(), '.dsh', 'profiles', 'desktop', 'node_modules', 'dsh-our-free-model')
-const DSH_HOME = process.env.DSH_PACK_HOME || DEFAULT_PACK_HOME
+// 默认使用随包分发的渠道运行时；显式设置 DSH_PACK_HOME 时以外部路径为准。
+const DSH_HOME = process.env.DSH_PACK_HOME || (existsSync(BUNDLED_PACK) ? BRIDGE_ROOT : DEFAULT_PACK_HOME)
 const PACK = path.join(DSH_HOME, 'vendor', 'channel-pack', 'pack.js')
 
 // 宿主 node_modules 的探测逻辑与 loader 共用同一份实现。
@@ -328,6 +330,120 @@ function withTimeout(promise, ms, label) {
   return Promise.race([promise, guard]).finally(() => clearTimeout(timer))
 }
 
+// ── Qoder 签到状态的只读查询 ──
+//
+// 端点与身份头取自 pack.js 的 `QODER` / `QODER_CN` 产品常量：
+//   openApiBase    —— `/sash/` 端点所在域（国际版 openapi.qoder.sh、CN openapi.qoder.com.cn）
+//   sashClientType —— 官方桌面客户端身份（`'10'`）。**不能省**：实测不带它时
+//                     活动列表返回空数组，带上才下发活动；用 CLI 身份 `'5'` 同样返回空。
+// 这两个值改错会得到「HTTP 200 + 空列表」，看起来像「没活动」而不是像报错。
+const QODER_PRODUCTS = {
+  qoder: { openApiBase: 'https://openapi.qoder.sh', sashClientType: '10' },
+  qodercn: { openApiBase: 'https://openapi.qoder.com.cn', sashClientType: '10' },
+}
+const QODER_REFRESH_PATH = '/api/v1/deviceToken/refresh'
+const QODER_CAMPAIGNS_PATH = '/sash/api/v1/me/campaigns'
+const QODER_TIMEOUT_MS = 15000
+
+function qoderHeaders(token, product) {
+  return {
+    Accept: 'application/json',
+    Authorization: `Bearer ${token}`,
+    'Cosy-ClientType': product.sashClientType,
+    'User-Agent': 'Qoder',
+  }
+}
+
+/**
+ * 用 refresh_token 换一个只用于本次查询的访问令牌。
+ *
+ * 不写回凭据库：`account.refresh` 才是续期的唯一写入口，它同时回写账号池的
+ * `expiresAt`。两条路径都写同一份凭据会让 refresh_token 轮换互相作废。
+ */
+async function qoderQueryToken(credential, product) {
+  const refreshToken = credential?.refresh_token
+  if (typeof refreshToken !== 'string' || refreshToken === '') return undefined
+  try {
+    const response = await fetch(`${product.openApiBase}${QODER_REFRESH_PATH}`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json', Accept: 'application/json', 'User-Agent': 'Qoder',
+      },
+      body: JSON.stringify({ refresh_token: refreshToken, machine_id: credential.machine_id }),
+      signal: AbortSignal.timeout(QODER_TIMEOUT_MS),
+    })
+    if (!response.ok) return undefined
+    const body = await response.json()
+    const token = body?.device_token ?? body?.token ?? body?.access_token
+    return typeof token === 'string' && token !== '' ? token : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * 算一个账号今天的签到状态，形状对齐 pack.js 的 `CheckinStatus`。
+ *
+ * 三种结果必须分开，不能都报成「没签」：
+ *   - 有 `CLAIM_BENEFIT` + `CLAIMABLE` → 今天可领（`todayCheckedIn: false`）；
+ *   - 有 `CLAIM_BENEFIT` + `CLAIMED`   → 今天已领（`todayCheckedIn: true`）；
+ *   - 一条 `CLAIM_BENEFIT` 都没有       → 上游没给这个账号下发领取活动。
+ *     最常见的原因是**资格不符**（2026-11-19 起 Qoder CN 只对付费/试用/会员卡
+ *     开放每日 100 Credits，体验版拿不到）。这条用 `actionRequired` + 说明文字
+ *     表达，让界面能显示「不可领」的**原因**而不是一句含糊的「未知」。
+ */
+async function qoderCheckinStatus(token, product) {
+  let body
+  try {
+    const response = await fetch(`${product.openApiBase}${QODER_CAMPAIGNS_PATH}`, {
+      method: 'GET', headers: qoderHeaders(token, product),
+      signal: AbortSignal.timeout(QODER_TIMEOUT_MS),
+    })
+    if (!response.ok) return null
+    body = await response.json()
+  } catch {
+    return null
+  }
+  const campaigns = Array.isArray(body?.campaigns) ? body.campaigns : []
+  const benefits = campaigns.filter(c => c?.actionType === 'CLAIM_BENEFIT')
+  const claimable = benefits.filter(c => c?.claimStatus === 'CLAIMABLE')
+  const claimed = benefits.filter(c => c?.claimStatus === 'CLAIMED')
+  if (claimable.length === 0 && claimed.length === 0) {
+    return {
+      active: false,
+      todayCheckedIn: false,
+      streakDays: 0,
+      dailyCredit: 0,
+      todayCredit: 0,
+      isStreakDay: false,
+      totalCredits: 0,
+      checkinDates: [],
+      activityName: '',
+      themeName: 'Qoder',
+      endTime: '',
+      // 界面据此显示「不可领」而不是「未签」：这两件事的自救方式完全不同。
+      actionRequired: true,
+      note: '上游未向该账号下发领取活动。Qoder CN 自 2026-11-19 起每日 100 Credits '
+        + '仅对付费订阅 / 试用期 / 会员卡开放，体验版（免费）账号领取不到。',
+    }
+  }
+  return {
+    active: true,
+    todayCheckedIn: claimable.length === 0,
+    streakDays: 0,
+    dailyCredit: 0,
+    todayCredit: 0,
+    isStreakDay: false,
+    totalCredits: 0,
+    checkinDates: [],
+    activityName: 'Qoder 每日领取',
+    themeName: 'Qoder',
+    endTime: claimable.length > 0 ? (claimable[0]?.endTime ?? '') : '',
+    actionRequired: false,
+    note: claimable.length > 0 ? '' : '今天已领取',
+  }
+}
+
 const handlers = {
   async ping() {
     return { channels: CHANNELS, bridge: 'pack', pack: PACK }
@@ -358,6 +474,60 @@ const handlers = {
       present[id] = described?.configured === true
     }
     return { present }
+  },
+  // Qoder 系的签到状态。
+  //
+  // ## 为什么不能转发 `credits.status`
+  //
+  // pack.js 的 `collectCreditsStatus` 对 Qoder 走的是**默认实现**
+  // `fetchCheckinStatus`，而那个函数打的是 `CHECKIN_ACTIVITY_STATUS_PATH`
+  // （`/v2/billing/meter/checkin-activity-status`）——那是 Buddy 系的端点。
+  //
+  // Qoder 上这个路径是 404，`fetchCheckinStatus` 于是返回 null，网关侧收到
+  // 一排 `status: null`，控制台永远显示「未知」。而 Qoder 的签到判据**本来
+  // 就不是签到状态端点**：`claimQoderDailyCheckin` 看的是 `/sash/api/v1/me/campaigns`
+  // 里有没有 `actionType === 'CLAIM_BENEFIT'` 且 `claimStatus === 'CLAIMABLE'`
+  // 的活动。三者必须一致，所以这里按 claim 的判据重算，而不是猜。
+  //
+  // ## 为什么还要刷新 token
+  //
+  // 凭据里的 `access_token` 是短期令牌（实测 30 天），过期后所有 `/sash/` 端点
+  // 都回 401 `TOKEN_EXPIRE`。`account.refresh` 会续期并写回，但它是个写动作、
+  // 一次只刷一个账号。状态查询是只读的冷数据，每轮都要跑，所以这里用凭据里的
+  // `refresh_token` 现换一个**只用于本次查询**的短期令牌，**不写回存储** ——
+  // 写回会与 `account.refresh` 的 refresh_token 轮换抢同一份凭据。
+  async 'qoder.checkinStatus'(payload) {
+    const provider = payload?.provider
+    const product = QODER_PRODUCTS[provider]
+    if (product === undefined) throw new Error(`不是 Qoder 渠道：${provider}`)
+    const listed = await rpc('account.list', { provider })
+    const accounts = (listed?.accounts ?? []).filter(
+      row => typeof row.id === 'string' && typeof row.credentialRef === 'string')
+    const results = []
+    for (const entry of accounts) {
+      try {
+        const resolved = await ctx.credentials.resolve(entry.credentialRef)
+        if (resolved?.value === undefined) {
+          results.push({ accountId: entry.id, nickname: entry.nickname, status: null })
+          continue
+        }
+        const credential = JSON.parse(resolved.value)
+        const token = await qoderQueryToken(credential, product)
+        if (token === undefined) {
+          results.push({ accountId: entry.id, nickname: entry.nickname, status: null })
+          continue
+        }
+        results.push({
+          accountId: entry.id,
+          nickname: entry.nickname,
+          status: await qoderCheckinStatus(token, product),
+        })
+      } catch (error) {
+        logs.push(['warn', `[channel-pack] qoder.checkinStatus ${entry.id} 失败: ${String(error)}`])
+        results.push({ accountId: entry.id, nickname: entry.nickname, status: null })
+      }
+    }
+    return { accounts: results }
   },
   async 'account.create'(payload) {
     if (credentialsReady === 'unavailable' || credentialsReady.startsWith('memory-fallback:')) {

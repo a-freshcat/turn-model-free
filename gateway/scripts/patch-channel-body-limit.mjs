@@ -29,7 +29,7 @@
 //   node scripts/patch-channel-body-limit.mjs --print   打印解析到的路径
 //
 // 源文件位置与桥一致：优先 `DSH_PACK_FILE`，其次 `DSH_PACK_PATCHED`，
-// 再次 `<DSH_PACK_HOME>/vendor/channel-pack/pack.js`，最后回落到已安装插件目录。
+// 再次随包分发的 `gateway/vendor/channel-pack/pack.js`，最后回落到旧版默认目录。
 import { existsSync, readFileSync, writeFileSync, copyFileSync, unlinkSync } from 'node:fs'
 import { execFileSync } from 'node:child_process'
 import path from 'node:path'

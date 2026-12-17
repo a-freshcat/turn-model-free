@@ -57,7 +57,7 @@ Antigravity 候选项目、稳定性证据及尚未实测的边界见
 │   ├── quota-models.mjs      # 三个池分组与同名别名合并
 │   ├── quota.css             # 沿用原设计令牌的看板样式
 │   ├── channel-runtime.js    # 保留原组件，仅替换 Gemini 渠道元数据
-│   └── vendor/turn-model-free/  # 本地参考源码原件与哈希清单
+│   └── vendor/turn-model-free/  # 归档的早期界面构建件与哈希清单（不再被控制台引用）
 ├── scripts/build_ui.py       # 从原件生成运行包
 ├── examples/
 │   ├── chat.json
@@ -77,7 +77,7 @@ Antigravity 候选项目、稳定性证据及尚未实测的边界见
 `http://127.0.0.1:8199/`，显示与本地 turn-model-free 相同的渠道卡、图标、折叠列表和昼夜风格。
 启动器通过一次性入口自动建立管理会话；直接访问地址时，可输入启动窗口显示的网关密钥。
 原件位于 `原 turn-model-free 源码快照目录`，
-8 个复用文件按原字节保存在 web/vendor/turn-model-free，哈希清单见其 provenance.json。
+控制台静态资源由 gateway/web/console.* 提供，另有早期界面构建件归档在 web/vendor/turn-model-free 仅供核对。
 
 点击「WorkBuddy 国内版 → 账号」可以看到两个演示账号，其他渠道按各自配置列出；
 演示账号不是已登录的真实厂商账号。右侧可测试同一个流式网关。

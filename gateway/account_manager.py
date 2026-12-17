@@ -148,6 +148,7 @@ class AccountManager:
         self.condition = anyio.Condition()
         self.cursor = 0
         self.cursors = {}
+        self.routing = {}
         now = time.monotonic()
         self.states = [
             _State(a, a.status, a.fail_count,
@@ -200,10 +201,17 @@ class AccountManager:
                 else:
                     group = (first.channel, first.driver, model) if first else ('unknown', model)
                 start = self.cursors.get(group, self.cursor)
+                policy = self.routing.get(first.channel, {}) if first else {}
+                if policy.get("mode") == "balanced":
+                    group = ("balanced", first.channel)
+                    start = self.cursors.get(group, 0)
                 available = {
                     s.account.id for s in eligible if s.status == "active"
                     and s.in_flight < s.account.max_concurrency
                 }
+                preferred = policy.get("accountId")
+                if preferred in available:
+                    start = next(i for i, state in enumerate(self.states) if state.account.id == preferred)
                 for offset in range(len(self.states)):
                     index = (start + offset) % len(self.states)
                     state = self.states[index]
