@@ -2,11 +2,11 @@
 
 本机模型账号管理与 OpenAI 兼容 API 网关。提供独立桌面客户端与网页端双模式：统一管理多家模型渠道的账号、查看积分与配额用量、设置账号使用策略，并把可用模型以统一的 OpenAI 兼容接口提供给任意客户端。
 
-**当前版本 v1.6.2** · [下载最新版本](https://github.com/a-freshcat/turn-model-free/releases/latest) · [更新记录](CHANGELOG.md)
+**当前版本 v1.6.3** · [下载最新版本](https://github.com/a-freshcat/turn-model-free/releases/latest) · [更新记录](CHANGELOG.md)
 
 ---
 
-## 1.6.2 全新一览
+## 1.6.3 全新一览
 
 - **11 个统一渠道**：华为云 CodeArts、腾讯 WorkBuddy 国内版（`buddy`）、腾讯 WorkBuddy 国际版（`workbuddy`）、阿里 Qoder、阿里 Qoder CN（`qodercn`）、TRAE 国内版 Lite（`trae`）、Raccoon、ZCode、MiniMax Code、Google Antigravity 以及 Gemini API Key（`gemini_api`）。
 - **渠道运行时随包分发**：`gateway/vendor/channel-pack/` 随仓库与发行包分发，开箱即用，无需另装外部插件即可启动渠道登录桥与内部网关（仅解析宿主模块时使用本机 DSH 运行时）。

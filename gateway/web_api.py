@@ -1037,6 +1037,61 @@ class WebManager:
                         "native_id": row["id"]})
         return out
 
+    async def sync_dsh_models_once(self) -> bool:
+        """把插件网关当前模型目录同步到 DSH 的 antigravity-pool 配置。"""
+        profile = Path(os.environ.get(
+            "DSH_PROFILE_PATH",
+            str(Path.home() / ".dsh" / "profiles" / "desktop" / "cordis.patch.yml"),
+        ))
+        try:
+            source_models = await self.plugin.probe(ensure_bridge=False)
+            if not source_models:
+                return False
+            text = profile.read_text(encoding="utf-8")
+        except (OSError, UnicodeError, PluginGatewayError):
+            return False
+        marker = re.compile(r"(?ms)(^        models:\r?\n)(.*?)(?=^- insert:)")
+        match = marker.search(text)
+        if match is None:
+            return False
+        ids = list(dict.fromkeys(model for model in source_models if "/" in model))
+        if not ids:
+            return False
+        existing = {}
+        for block in re.finditer(r"(?ms)^          - id: ([^\r\n]+)\r?\n(.*?)(?=^          - id: |^- insert:)", text):
+            existing[block.group(1).strip()] = block.group(0).rstrip("\r\n")
+        blocks = []
+        for model in ids:
+            old = existing.get(model)
+            if old:
+                blocks.append(old)
+                continue
+            blocks.append(
+                "          - id: " + model + "\n"
+                "            name: " + model + "\n"
+                "            contextWindow: 512000\n"
+                "            maxTokens: 64000\n"
+                "            input:\n"
+                "              - text\n"
+                "            reasoningEfforts:\n"
+                "              off: null\n"
+                "              low: low\n"
+                "              medium: medium\n"
+                "              high: high\n"
+                "              max: max"
+            )
+        replacement = match.group(1) + "\n".join(blocks) + "\n"
+        updated = text[:match.start()] + replacement + text[match.end():]
+        if updated == text:
+            return False
+        temporary = profile.with_name(profile.name + ".sync.tmp")
+        try:
+            temporary.write_text(updated, encoding="utf-8", newline="")
+            os.replace(temporary, profile)
+        finally:
+            temporary.unlink(missing_ok=True)
+        return True
+
     async def rpc(self, method, payload, base):
         if method in {"account.test", "account.refresh"}:
             self.protection.check()

@@ -1,6 +1,6 @@
 {
   "name": "turn-model-free",
-  "version": "1.6.2",
+  "version": "1.6.3",
   "private": true,
   "type": "module",
   "description": "本机模型账号管理与 OpenAI 兼容 API 网关：统一管理多家模型账号、配额与模型接入，提供原创纸感桌面控制台和桌面/网页两种启动方式，内置自包含的渠道运行时与本地转换层。",

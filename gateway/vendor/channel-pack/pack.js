@@ -40277,7 +40277,9 @@ function classifyTraeError(status, body) {
     if (body.includes(marker)) return "quota-exceeded";
   }
   if (body.includes("4011") || body.includes('"code":4011')) {
-    return "soft-rate";
+    // TRAE also uses 4011 for a rejected device fingerprint. Treating it as
+    // model rate limiting poisons modelRateLimits and hides a usable account.
+    return "device-fingerprint";
   }
   if (status === 401) {
     for (const marker of SESSION_DEAD_MARKERS) {
@@ -40343,7 +40345,7 @@ var TRAE_RATE_LIMIT_FALLBACK_MS = 36e5;
 var TRAE_MAX_ROTATE = 3;
 var TRAE_ROTATABLE_STREAM_ERROR = "TRAE_ROTATABLE_STREAM_ERROR";
 function isRotatableStreamError(code) {
-  return code === 1005 || code === 4008 || code === 4011;
+  return code === 1005 || code === 4008;
 }
 var TRAE_MACHINE_ID_ROTATE_EVERY = 4;
 function errorMessage5(error) {
@@ -43155,10 +43157,17 @@ var RACCOON = {
 // vendor/channel-pack/src/raccoon-adapter.ts
 function isQuotaError(data) {
   const error = typeof data.error === "object" && data.error !== null ? data.error : data;
-  return String(error.code ?? data.code) === "402" || /积分不足|余额不足|insufficient[_\s]+(?:points|balance|credits)/i.test(
+  return String(error.code ?? data.code) === "402" || String(error.code ?? data.code) === "200109" || /积分不足|余额不足|异常调用|非官方客户端|insufficient[_\s]+(?:points|balance|credits)/i.test(
     String(error.message ?? error.msg ?? "")
   );
 }
+function isRaccoonTemporaryRestriction(data) {
+  const error = typeof data?.error === "object" && data.error !== null ? data.error : data ?? {};
+  return String(error.code ?? data?.code) === "200109" || /异常调用|非官方客户端|temporary restriction|unofficial client/i.test(
+    String(error.message ?? error.msg ?? "")
+  );
+}
+var RACCOON_RESTRICTION_COOLDOWN_MS = 3 * 60 * 60 * 1e3;
 function raccoonThinkingExtraBody(effort) {
   if (effort === void 0 || effort.length === 0) return void 0;
   const type = effort === RACCOON_EFFORT_OFF ? "disabled" : "enabled";
@@ -43389,6 +43398,7 @@ var RaccoonAdapter = class extends LlmAdapter8 {
     for (let attempt = 0; attempt < 3; attempt++) {
       if (accountId) tried.add(accountId);
       let emitted = false;
+      let temporaryRestriction = false;
       try {
         let response = await send();
         if (response.status === 401 || response.status === 403) {
@@ -43404,7 +43414,9 @@ var RaccoonAdapter = class extends LlmAdapter8 {
           const errorText = await response.text().catch(() => "");
           let quota = response.status === 402;
           try {
-            quota ||= isQuotaError(JSON.parse(errorText));
+            const payload = JSON.parse(errorText);
+            temporaryRestriction = isRaccoonTemporaryRestriction(payload);
+            quota ||= isQuotaError(payload) || temporaryRestriction;
           } catch {
           }
           throw new LlmError11(
@@ -43426,8 +43438,12 @@ var RaccoonAdapter = class extends LlmAdapter8 {
         return;
       } catch (error) {
         if (options.signal?.aborted || !(error instanceof LlmError11) || error.code !== "QUOTA_EXCEEDED") throw error;
+        temporaryRestriction ||= /200109|异常调用|非官方客户端|temporary restriction|unofficial client/i.test(error.message ?? "");
         if (accountId) {
-          await this.options.accountPool?.updateModelRateLimit(accountId, options.model, nextUtc8DayStartMs());
+          const resetAt = temporaryRestriction
+            ? Date.now() + RACCOON_RESTRICTION_COOLDOWN_MS
+            : nextUtc8DayStartMs();
+          await this.options.accountPool?.updateModelRateLimit(accountId, options.model, resetAt);
         }
         if (emitted || attempt === 2 || this.options.nextAccount === void 0) throw error;
         const next = await this.options.nextAccount(options.model, tried);
@@ -58155,6 +58171,43 @@ async function fetchCodeArtsOpsActivitiesDetailed(credential, fetcher = fetch) {
 function findDailyCheckinActivity(activities) {
   return activities.find((activity) => activity.type === CODEARTS_DAILY_LOGIN_TYPE);
 }
+async function fetchCodeArtsCheckinStatus(credential, _product, fetcher = fetch) {
+  const result = await fetchCodeArtsOpsActivitiesDetailed(credential, fetcher);
+  if (!result.ok) return null;
+  const activity = findDailyCheckinActivity(result.activities);
+  if (activity === void 0) return {
+    active: false,
+    todayCheckedIn: false,
+    streakDays: 0,
+    dailyCredit: 0,
+    todayCredit: 0,
+    isStreakDay: false,
+    totalCredits: 0,
+    checkinDates: [],
+    activityName: "每日签到",
+    themeName: "",
+    endTime: ""
+  };
+  const upstreamConfirmed = CLAIMED_STATUSES.includes(activity.status);
+  const todayCheckedIn = false;
+  return {
+    active: true,
+    todayCheckedIn,
+    streakDays: 0,
+    dailyCredit: activity.amount,
+    todayCredit: 0,
+    isStreakDay: false,
+    totalCredits: 0,
+    checkinDates: [],
+    activityName: activity.title || "每日签到",
+    themeName: "",
+    endTime: "",
+    pendingVerification: upstreamConfirmed && activity.claimable !== true,
+    note: upstreamConfirmed && activity.claimable !== true
+      ? "上游已确认活动投递，但未提供当天到账流水，余额变化需稍后核对"
+      : ""
+  };
+}
 async function claimCodeArtsDailyCheckin(credential, fetcher = fetch) {
   const infoResult = await fetchCodeArtsAccountInfoDetailed(credential, fetcher);
   if (!infoResult.ok) {
@@ -62019,12 +62072,12 @@ function registerChannelPackEndpoints(ctx, pool, codearts, buddy, workbuddy, lob
         const req = payload;
         if (req.provider === "codearts") {
           const accounts2 = await pool.listAccounts(req.provider);
-          return {
-            ok: true,
-            value: {
-              accounts: accounts2.map((entry) => ({ accountId: entry.id, nickname: entry.nickname, status: null }))
-            }
-          };
+          const codeartsStatusValues = await collectCreditsStatus(accounts2, void 0, {
+            resolve: (ref) => ctx.credentials.resolve(ref),
+            fetchStatus: (credential) => fetchCodeArtsCheckinStatus(credential, void 0, fetch),
+            warn: (msg) => ctx.logger?.warn?.(msg)
+          });
+          return { ok: true, value: { accounts: codeartsStatusValues } };
         }
         if (req.provider === LOBSTERAI.id) {
           const accounts2 = await pool.listAccounts(req.provider);

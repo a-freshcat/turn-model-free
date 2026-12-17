@@ -1,5 +1,19 @@
 # 版本变更
 
+## v1.6.3 — 2026-12-18
+
+### 渠道状态与模型同步
+
+- CodeArts 签到状态改为读取华为 SNAP 活动接口，`CONFIRMED` 显示为“到账待核实”，避免把活动投递误报成积分已到账。
+- 网关定时从插件 `/v1/models` 同步 DSH `antigravity-pool.models`，新增渠道后无需手工补模型条目。
+- TRAE 业务码 `4011` 单独归类为设备指纹问题，不再伪装成模型限流并写入 `modelRateLimits`；真实 429、1005、4008 仍保留限流冷却。
+- Raccoon 业务码 `200109` 写入账号级临时冷却并自动换号，避免一次账号风控中断整轮任务。
+
+### 生效说明
+
+- 需要重启 TurnModelFree 外层网关与内层渠道网关，加载新的 Python 与 channel-pack 代码。
+- DSH profile loader 不监视外部 `cordis.patch.yml` 变化，模型同步写入后需重启 DSH 或执行 profile reload。
+
 ## v1.6.2 — 2026-12-17
 
 ### 修复 TRAE 国内版请求失败（设备标识形态）
