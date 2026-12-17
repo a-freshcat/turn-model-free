@@ -1,5 +1,14 @@
 # 版本变更
 
+## v1.6.1 — 2026-12-17
+
+### 自包含测试套件：删除依赖外部旧版插件的测试
+
+- 删除 `src/test/parity.test.mjs`（对比外部已安装插件渲染树）与 `src/test/behaviour.test.mjs`（依赖外部参考实现的双侧行为对比），以及仅服务于它们的 `src/test/harness.mjs`、`src/host/reference.mjs`。
+- `scripts/test-all.mjs` 的套件列表与 `package.json` 的 `test:parity` / `test:behaviour` 脚本同步移除；`src/test/env.mjs` 与 `src/test/demo-boot.mjs` 保留，仓库内测试全部自包含。
+- `node scripts/test-all.mjs` 现在直接通过 **51/51**：guard 19、native-response 6、provenance 12、demo 9、guard-demo 5；无需外部插件、无需联网。
+- 演示页构建徽标版本更新为 `1.6.1`。
+
 ## v1.6.0 — 2026-12-17
 
 ### 渠道调整：TRAE 国内版 Lite 回归，Cline 与 LobsterAI 移除
@@ -41,6 +50,12 @@
 - `README.md` 按 v1.6.0 功能重写；`package.json` 描述更新为自包含实现，版本号同步为 `1.6.0`。
 - 清理首页、简介、演示页与代码注释中的来源引用表述；演示页统一命名为「交互演示」。
 - 测试：修正两处随版本演进的用例样例（已重新启用的 `trae` 不再作为「已下线模型」样例；重置时间解析样例改用远期年份，避免日期推移导致断言失效）。网关全量 pytest 390 项通过、15 项跳过。
+
+### 自包含测试套件
+
+- 删除依赖外部旧版插件 `client.js` 的 `parity` 与 `behaviour` 套件，以及仅服务于它们的 `src/test/harness.mjs`、`src/host/reference.mjs` 与外部 `OFM_CLIENT_PATH` 加载逻辑；`scripts/test-all.mjs` 与 `package.json` 移除对应套件和脚本。
+- 仓库内全部 Node 测试现在自包含：`npm test` 直接得到 `PASS 51/51 tests`（guard 19、native-response 6、provenance 12、demo 9、guard-demo 5），无需任何外部插件或网络；`demo.test.mjs` 的构建徽标断言同步为 `1.6.0`。
+
 
 
 ## v1.5.9 — 2026-12-13

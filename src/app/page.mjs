@@ -2,15 +2,14 @@
  * Assembles everything the copied page needs, in one place, so the app, the
  * tests and the parity harness all mount it with identical wiring.
  *
- * The wiring mirrors the plugin's own module scope:
+ * All page wiring is assembled here so the offline demo and its tests mount the
+ * same component tree:
  *   - React + its six hooks, and the `h` shorthand the page is written in;
- *   - the plugin's shared primitives (`Pill`, `Switch`, `showToast`, `kilo`,
- *     `ago`) — imported from the extracted copy of *that* code, not re-invented;
- *   - `post`, the plugin's JSON API helper, kept for the `/open-external` call
- *     the login flow makes on hosts that cannot open a popup;
- *   - the dictionary: the plugin's `chan.*` strings, copied out of its zh/en
- *     DICT, with a `t()` binder that does the same `{placeholder}` substitution
- *     and falls back to the key like the shell's locale service.
+ *   - shared primitives (`Pill`, `Switch`, `showToast`, `kilo`, `ago`);
+ *   - `post`, the JSON API helper used by the `/open-external` call when a host
+ *     cannot open a popup;
+ *   - the dictionary: `chan.*` strings (zh/en) with a `t()` binder that performs
+ *     `{placeholder}` substitution and falls back to the key.
  */
 
 import { createChannelsPage, createHelpers, PROVENANCE } from '../extracted/channels-page.js'
@@ -34,7 +33,7 @@ export function createTranslator(dict, locale = 'zh') {
 
 /**
  * @param {object} options
- * @param {object} options.channelDict  `{ zh: {...}, en: {...} }` — the plugin's chan.* strings
+ * @param {object} options.channelDict  `{ zh: {...}, en: {...} }` — zh/en chan.* strings
  * @param {Function} options.h  React.createElement
  * @param {Function} options.Fragment
  * @param {string} [options.locale]
@@ -70,7 +69,7 @@ export function createPage(deps) {
   return { ...page, ...helpers, t, dict }
 }
 
-/** Renders just the page (what the plugin's settings shell does for the tab). */
+/** Renders just the page section. */
 export function channelsSection(props) {
   const { ChannelsPage } = props.page
   return props.h(ChannelsPage, { t: props.page.t, ctx: props.ctx, summary: props.summary })

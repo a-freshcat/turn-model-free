@@ -2,11 +2,11 @@
 
 本机模型账号管理与 OpenAI 兼容 API 网关。提供独立桌面客户端与网页端双模式：统一管理多家模型渠道的账号、查看积分与配额用量、设置账号使用策略，并把可用模型以统一的 OpenAI 兼容接口提供给任意客户端。
 
-**当前版本 v1.6.0** · [下载最新版本](https://github.com/a-freshcat/turn-model-free/releases/latest) · [更新记录](CHANGELOG.md)
+**当前版本 v1.6.1** · [下载最新版本](https://github.com/a-freshcat/turn-model-free/releases/latest) · [更新记录](CHANGELOG.md)
 
 ---
 
-## 1.6.0 全新一览
+## 1.6.1 全新一览
 
 - **11 个统一渠道**：华为云 CodeArts、腾讯 WorkBuddy 国内版（`buddy`）、腾讯 WorkBuddy 国际版（`workbuddy`）、阿里 Qoder、阿里 Qoder CN（`qodercn`）、TRAE 国内版 Lite（`trae`）、Raccoon、ZCode、MiniMax Code、Google Antigravity 以及 Gemini API Key（`gemini_api`）。
 - **渠道运行时随包分发**：`gateway/vendor/channel-pack/` 随仓库与发行包分发，开箱即用，无需另装外部插件即可启动渠道登录桥与内部网关（仅解析宿主模块时使用本机 DSH 运行时）。
@@ -17,6 +17,7 @@
 - **模型别名与内置优先级**：CodeArts 模型别名反向映射与内置模型优先级已随源码提供补丁脚本（`gateway/scripts/patch-codearts-model-alias.mjs`、`patch-codearts-builtin-priority.mjs`），可按需对渠道运行时应用。
 - **桌面 / 网页双模式**：桌面端基于 WebView2，使用 `TurnModelFree.exe` 一键启动、无控制台黑框；网页端默认 `http://127.0.0.1:8199/`，也可从命令行指定端口或仅启动后台服务。
 - **协议与保护**：OpenAI 兼容 `/v1/models`、`/v1/chat/completions`（JSON 与 SSE 流式）、生图 `/v1/images/generations` 与网页搜索 `/v1/search`；内置请求并发与频率上限、故障冷却、上游拒绝保护、诊断信息复制与统一健康探测。
+- **自包含测试**：`npm test` 直接运行仓库内全部 Node 套件（51 项全绿），不依赖任何外部已安装插件或网络；`pytest` 全量 390 项通过。
 
 ---
 

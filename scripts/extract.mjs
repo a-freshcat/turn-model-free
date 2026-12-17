@@ -290,7 +290,7 @@ const keyframeBlocks = flatBlocks.filter(block => block.prelude.startsWith('@key
  * Retained blocks keep their original text *verbatim* (including a selector
  * list broken across lines and the body's own formatting): a pretty-printer
  * here would mean the "copy" no longer matches the source it claims to
- * reproduce, and the parity test could not prove provenance.
+ * reproduce, and provenance checks could not verify the build.
  */
 function renderCss() {
   const lines = []

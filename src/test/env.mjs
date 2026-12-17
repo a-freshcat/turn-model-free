@@ -49,9 +49,9 @@ export function createEnvironment(options = {}) {
     return id
   }
   const cancel = id => { timers.delete(id) }
-  // Both halves run in this realm, and the reference bundle's timers resolve to
-  // the globals — so the virtual clock has to be installed on globalThis too,
-  // not only on `window`, or one side would poll in real time.
+  // Components run in this realm and resolve timers from the globals — install
+  // the virtual clock on globalThis too, not only on `window`, or polling would
+  // fall back to real time.
   const virtualTimers = {
     setTimeout: (handler, delay, ...args) => schedule('timeout', handler, delay, args),
     clearTimeout: id => cancel(id),

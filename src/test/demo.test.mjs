@@ -67,7 +67,7 @@ export default {
           const log = document.getElementById('rpc-log')
           assert.ok(log.childNodes.length > 0, 'rpc log rendered')
           assert.includes(log.textContent, 'provider.status')
-          assert.includes(document.getElementById('build-info').textContent, '2.5.4')
+          assert.includes(document.getElementById('build-info').textContent, '1.6.1')
         } finally { restore() }
       },
     },

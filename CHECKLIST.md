@@ -18,7 +18,7 @@ npm ci
 node scripts/test-all.mjs
 ```
 
-**期望**：末尾 `PASS`，退出码 0（需要 Node 22+）。
+**期望**：末尾 `PASS 51/51 tests`，退出码 0（需要 Node 22+）。
 
 ## 2. 网关测试
 
@@ -33,7 +33,7 @@ python -m pytest tests -q
 
 - `node scripts/build-demo.mjs` 重新生成 `dist/`。
 - 双击 `dist/index.html`：离线模拟，不联网、不登录、不读凭据。
-- `node scripts/test-all.mjs` 覆盖演示页冒烟与防护实验台。
+- `node scripts/test-all.mjs` 覆盖全部 Node 套件（自包含、无需外部插件）。
 
 ## 4. 渠道运行时
 

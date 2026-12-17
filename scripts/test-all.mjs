@@ -2,8 +2,8 @@
  * Runs the whole suite in one process, in a fixed order, and prints a summary.
  *
  * Order matters: the demo tests exercise the *built* artifact, so the build is
- * refreshed first, and the provenance tests run last because they are the ones
- * that would notice the extractor being out of date.
+ * refreshed first. All suites are self-contained and run without any external
+ * installed plugin or network access.
  *
  * The generator scripts run as child processes with `stdio: 'inherit'` — this
  * sandbox forbids capturing another program's piped output, so a plain
@@ -85,8 +85,6 @@ const suites = [
   // 用原生 Response 复测管道：假响应曾掩盖 body 只能读一次的缺陷
   'src/test/native-response.test.mjs',
   'src/test/provenance.test.mjs',
-  'src/test/parity.test.mjs',
-  'src/test/behaviour.test.mjs',
   'src/test/demo.test.mjs',
   'src/test/guard-demo.test.mjs',
 ]
