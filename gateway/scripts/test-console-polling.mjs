@@ -488,7 +488,7 @@ check('一键领取只打支持签到的渠道', claims, ['buddy'])
 /* 不支持签到的渠道不渲染按钮 —— 这是「点了必然失败」的那类按钮。 */
 reset()
 const statusesStub = rpcPayload('provider.status').value.statuses
-check('workbuddy/raccoon 的能力是 false（后端明确没有签到接口）',
+check('buddy=true / antigravity=false（能力表来自后端）',
   [statusesStub.buddy.capabilities.claim, statusesStub.antigravity.capabilities.claim],
   [true, false])
 check('本机 API Key 渠道的能力表里 balances=false、plugin=false',

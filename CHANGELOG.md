@@ -1,5 +1,16 @@
 # 版本变更
 
+## v1.6.3 — 2026-12-17
+
+### 商汤 Raccoon（小浣熊）每日积分领取与账号恢复
+
+- 网关新增 Raccoon 每日积分领取能力：`credits.status` 读取 `GET /api/web/office/v3/setting_info` 的 `data.daily_point_claim`（`claimable` / `claimed`）映射为统一签到状态；`credits.claimAll` 走 `POST /api/web/points/v2/daily-claim/prepare` → `POST /api/web/points/v2/daily-claim`（`{claim_token, captcha_param}`），已领（1000204）按已领取收口，验证码类（1000201/1000202）与忙碌（1000208）如实返回失败原因。
+- `gateway/web_api.py` 的 `_PLUGIN_CLAIM` / `_PLUGIN_CREDIT_STATUS` 加入 `raccoon`，面板恢复显示 Raccoon 的「领取」按钮与签到状态；`gateway/web/console.mjs` 的一键领取提示同步更新。
+- 说明：2026-12 起上游把每日积分（免费版每天 300）改为网页端手动「领取积分」，并把阿里云滑块验证与领取写死在官方前端同一回调；纯 HTTP 自动领取通常会被 `1000201 captcha_invalid` 拦截。本实现保留真实领取尝试，被拦截时提示到 `https://xiaohuanxiong.com/work` 手动领取，不伪装成功；拿到有效 `RACCOON_CAPTCHA_PARAM` 环境变量时也可通过接口领取。
+- 恢复本地 Raccoon 账号索引：`~/.dsh/channel-pack/state.json` 重新加入两个账号条目 `raccoon-3e46fcf7`（RaccoonDaniel 153******48）与 `raccoon-e1d3c843`（RaccoonJoshua 159******32），对应凭据 `RACCOON_ACCOUNT_C6B3CEDA` / `RACCOON_ACCOUNT_4E9D4990`。注意：这两份本地 token 的 `exp` 分别为 2026-12-03 与 2026-12-04，已过期；上游 `refresh` 返回 `401 200003 authorization_verify_error`，需要用户在面板重新扫码/短信登录一次。
+- 线上探测：`https://xiaohuanxiong.com/`、`/work`、`/login` 均返回 HTTP 200（约 0.4–0.9 秒），`/api/web/auth/v1/refresh` 对空 body 返回正常参数校验错误，说明当时官网与 API 可达；用户近期网页登录异常更可能是其账号会话/上游设备风控侧问题（2026-12 起上游新增 trusted_device 绑定与异常验证），不是本地网关故障。
+- 验证：`node scripts/test-all.mjs` → PASS 51/51；`gateway/scripts/test-console-polling.mjs` → 49 项全部通过；`pytest gateway/tests/test_capabilities.py gateway/tests/test_console.py` → 30 passed；桌面网关 `provider.status` 对 raccoon 返回 `claim:true, creditStatus:true`，`credits.claimAll` 对过期凭据返回结构化失败（code=200003）。
+
 ## v1.6.2 — 2026-12-17
 
 ### 修复 TRAE 国内版请求失败（设备标识形态）

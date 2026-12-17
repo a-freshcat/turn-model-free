@@ -48777,6 +48777,100 @@ async function fetchRaccoonOnboardingStatus(product, credential, fetcher = fetch
   return { claimed, points };
 }
 
+// ── 每日积分（每日签到，2026-12 起上游改为网页端手动「领取积分」+ 阿里云滑块验证）──
+var RACCOON_DAILY_CLAIM_POINTS = 300;
+async function fetchRaccoonDailyClaimStatus(product, credential, fetcher = fetch) {
+  const envelope = await requestJson(
+    `${product.apiBase}/api/web/office/v3/setting_info`,
+    credential,
+    product,
+    { method: "GET" },
+    fetcher
+  );
+  if (!envelope.ok || envelope.data === void 0) return null;
+  const claim = envelope.data.daily_point_claim;
+  if (typeof claim !== "object" || claim === null) return null;
+  const status = typeof claim.status === "string" ? claim.status : "";
+  if (status !== "claimable" && status !== "claimed") return null;
+  const points = readNumber2(claim.points) ?? RACCOON_DAILY_CLAIM_POINTS;
+  const claimed = status === "claimed";
+  return {
+    active: true,
+    todayCheckedIn: claimed,
+    streakDays: 0,
+    dailyCredit: points,
+    todayCredit: claimed ? points : 0,
+    isStreakDay: false,
+    totalCredits: 0,
+    checkinDates: [],
+    activityName: "每日积分",
+    themeName: "",
+    endTime: ""
+  };
+}
+async function claimRaccoonDailyPoints(product, credential, fetcher = fetch) {
+  const prepared = await requestJson(
+    `${product.apiBase}/api/web/points/v2/daily-claim/prepare`,
+    credential,
+    product,
+    { method: "POST", body: "{}" },
+    fetcher
+  );
+  if (!prepared.ok || prepared.data === void 0) {
+    return {
+      kind: "failed",
+      code: prepared.code,
+      message: prepared.message.length > 0 ? prepared.message : "每日积分领取准备失败"
+    };
+  }
+  const claimToken = typeof prepared.data.claim_token === "string" ? prepared.data.claim_token : "";
+  const points = readNumber2(prepared.data.points) ?? RACCOON_DAILY_CLAIM_POINTS;
+  if (claimToken.length === 0) {
+    return { kind: "failed", code: -1, message: "每日积分领取响应缺少 claim_token" };
+  }
+  // 官方前端把「阿里云滑块验证」和 claimDailyPoints 写死在同一次回调里；纯 HTTP 拿不到
+  // 合格 captcha_param。这里保留一次真实领取尝试：若上游无痕验证直接放行则成功；
+  // 被验证码拦截（1000201/1000202）时如实返回失败并提示去网页端手动领取，绝不伪装成功。
+  const captchaParam = (process.env.RACCOON_CAPTCHA_PARAM ?? "").trim() || "x";
+  const claimed = await requestJson(
+    `${product.apiBase}/api/web/points/v2/daily-claim`,
+    credential,
+    product,
+    {
+      method: "POST",
+      body: JSON.stringify({ claim_token: claimToken, captcha_param: captchaParam })
+    },
+    fetcher
+  );
+  if (claimed.ok && claimed.data !== void 0 && claimed.data.status === "claimed") {
+    const granted = readNumber2(claimed.data.granted_points);
+    return {
+      kind: "claimed",
+      credit: granted !== void 0 && granted >= 0 ? granted : points,
+      streakDays: 0,
+      isStreakDay: false,
+      unit: "credit",
+      coversToday: true
+    };
+  }
+  const code = claimed.code;
+  if (code === 1000204) {
+    return { kind: "already-claimed", message: "今日每日积分已领取", coversToday: true };
+  }
+  if (code === 1000201 || code === 1000202) {
+    return {
+      kind: "failed",
+      code,
+      message: `今日每日积分需在网页端手动领取：上游新增阿里云滑块验证，自动领取被拦截（code=${code}）`
+    };
+  }
+  if (code === 1000208) {
+    return { kind: "failed", code, message: "每日积分领取繁忙（上游系统繁忙），请稍后再试" };
+  }
+  const detail = claimed.message.length > 0 ? claimed.message : `code=${code}`;
+  return { kind: "failed", code, message: `每日积分领取失败：${detail}` };
+}
+
 // vendor/channel-pack/src/raccoon-oauth.ts
 import { randomBytes as randomBytes5 } from "node:crypto";
 function parseEnvelope2(payload, status) {
@@ -61985,6 +62079,15 @@ function registerChannelPackEndpoints(ctx, pool, codearts, buddy, workbuddy, lob
           );
           return { ok: true, value: { accounts: value } };
         }
+        if (req.provider === RACCOON.id) {
+          const raccoonStatusAccounts = await pool.listAccounts(req.provider);
+          const raccoonStatusValues = await collectCreditsStatus(raccoonStatusAccounts, RACCOON, {
+            resolve: (ref) => ctx.credentials.resolve(ref),
+            fetchStatus: (credential, product2) => fetchRaccoonDailyClaimStatus(product2, credential, fetch),
+            warn: (msg) => ctx.logger?.warn?.(msg)
+          });
+          return { ok: true, value: { accounts: raccoonStatusValues } };
+        }
         const product = productById(req.provider);
         if (product === void 0) {
           return { ok: false, error: { code: "bad-request", message: `unsupported provider: ${req.provider}` } };
@@ -62106,13 +62209,13 @@ function registerChannelPackEndpoints(ctx, pool, codearts, buddy, workbuddy, lob
           };
         }
         if (req.provider === RACCOON.id) {
-          return {
-            ok: false,
-            error: {
-              code: "bad-request",
-              message: "Raccoon Work \u4E0D\u652F\u6301\u6BCF\u65E5\u7B7E\u5230\uFF08\u6BCF\u65E5\u79EF\u5206\u7531\u670D\u52A1\u7AEF\u81EA\u52A8\u53D1\u653E\uFF1B\u767B\u5F55\u5956\u52B1\u8BF7\u5728\u300C\u65B0\u624B\u4EFB\u52A1\u300D\u4E2D\u9886\u53D6\uFF09"
-            }
-          };
+          const value2 = await collectClaimResults(accounts, RACCOON, {
+            resolve: (ref) => ctx.credentials.resolve(ref),
+            fetchStatus: (credential, product2) => fetchRaccoonDailyClaimStatus(product2, credential, fetch),
+            claim: (credential, product2) => claimRaccoonDailyPoints(product2, credential, fetch),
+            warn: (msg) => ctx.logger?.warn?.(msg)
+          });
+          return { ok: true, value: value2 };
         }
         if (req.provider === MINIMAX.id) {
           const value2 = await collectClaimResults(accounts, void 0, {

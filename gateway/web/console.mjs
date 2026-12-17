@@ -1543,7 +1543,7 @@ $('claim-all').addEventListener('click', async event => {
       && status?.capabilities?.claim === true
   })
   if (!providers.length) {
-    window.alert('当前已接入的渠道里没有支持领取积分的。\n（Raccoon、WorkBuddy 的后端没有签到接口。）')
+    window.alert('当前已接入的渠道里没有支持领取积分的。\n（WorkBuddy 国际版的后端没有签到接口；Raccoon 每日积分需网页端手动领取并过阿里云滑块验证。）')
     return
   }
   claiming = 'all'

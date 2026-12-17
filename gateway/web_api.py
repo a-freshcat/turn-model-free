@@ -298,20 +298,21 @@ def channel_capabilities(channel: str) -> dict:
     }
 
 
-# pack.js `credits.status` 有分支的渠道。raccoon 没有独立状态端点，调用会
-# 得到 `unsupported provider`，所以不声明。
+# pack.js `credits.status` 有分支的渠道（raccoon 现在读 setting_info 的
+# daily_point_claim 判断今天是否已领取每日积分）。
 #
 # qoder 系**也不走那条分支**（会拿到 404 → status null），但网关自己算得出它
 # 的签到状态（见 `WebManager.qoder_checkin_status`），所以它们仍然要出现在这里：
 # 这张表决定前端**要不要发**那次查询，而不是查询由谁实现。
 _PLUGIN_CREDIT_STATUS = frozenset({
-    "codearts", "buddy", "workbuddy", "trae", "minimax", "qoder", "qodercn",
+    "codearts", "buddy", "workbuddy", "trae", "minimax", "raccoon", "qoder", "qodercn",
 })
 
-# pack.js `credits.claimAll` 有签到实现的渠道。workbuddy / raccoon 明确
-# 返回「后端没有签到接口」，不声明。
+# pack.js `credits.claimAll` 有签到实现的渠道。raccoon 已实现每日积分领取
+# （setting_info → daily-claim/prepare → daily-claim）；workbuddy 仍明确返回
+# 「后端没有签到接口」，不声明。
 _PLUGIN_CLAIM = frozenset({
-    "codearts", "buddy", "qoder", "qodercn", "trae", "minimax",
+    "codearts", "buddy", "qoder", "qodercn", "trae", "minimax", "raccoon",
 })
 
 # Qoder 系两家。它们的签到判据与其它渠道**不同**：不是「签到状态端点回
@@ -1138,8 +1139,9 @@ class WebManager:
             return {"models": models}
         if method == "credits.status":
             # 签到状态归插件：各家的 `checked_in` 字段形状不同，pack.js 已经
-            # 按渠道解析过。没有状态的渠道（qoder 系、raccoon、zcode）由 pack.js
-            # 回 `unsupported provider`，这里当「没有可展示的状态」处理，不报错。
+            # 按渠道解析过。raccoon 读 setting_info.daily_point_claim 映射成统一形状；
+            # 没有状态的渠道（qoder 系、zcode）由 pack.js 回 `unsupported provider`，
+            # 这里当「没有可展示的状态」处理，不报错。
             if provider is None or provider in LOCAL_CHANNELS:
                 return {"accounts": []}
             if provider in _QODER_CHANNELS:
