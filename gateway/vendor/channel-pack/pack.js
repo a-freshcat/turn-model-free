@@ -68961,6 +68961,7 @@ function apply(ctx, config = {}) {
         reportLedgerAccount(TRAE.id, available2.entry.id);
         return available2.credential;
       }
+      throwIfAllAccountsRateLimited(TRAE, modelId);
       const resolved = await ctx.credentials.resolve(credentialRef16(TRAE.defaultCredentialRef));
       if (!resolved) return void 0;
       try {
