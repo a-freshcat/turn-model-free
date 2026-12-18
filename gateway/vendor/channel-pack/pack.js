@@ -38593,8 +38593,12 @@ async function* consumeOpenAiSse(response, options, config) {
           } catch {
           }
         }
-        if (data.choices === void 0 && config.isQuotaError?.(data)) {
-          throw new LlmError6(`${label}: ${errorDetail4(payload)}`, "QUOTA_EXCEEDED");
+        if (data.choices === void 0 && (config.isQuotaError?.(data) || config.isTemporaryError?.(data))) {
+          const temporary = config.isTemporaryError?.(data) === true;
+          throw new LlmError6(
+            `${label}: ${errorDetail4(payload)}`,
+            temporary ? "UPSTREAM_TEMPORARY" : "QUOTA_EXCEEDED"
+          );
         }
         if (data.error !== void 0) {
           throw new LlmError6(`${label}: ${data.error.message ?? "unknown error"}`, "SERVER");
@@ -38824,8 +38828,13 @@ async function* consumeOpenAiSse(response, options, config) {
       data = JSON.parse(rawJson);
     } catch {
     }
-    if (typeof data === "object" && data !== null && !Array.isArray(data) && config.isQuotaError?.(data)) {
-      throw new LlmError6(`${label}: ${errorDetail4(rawJson)}`, "QUOTA_EXCEEDED");
+    if (typeof data === "object" && data !== null && !Array.isArray(data) &&
+      (config.isQuotaError?.(data) || config.isTemporaryError?.(data))) {
+      const temporary = config.isTemporaryError?.(data) === true;
+      throw new LlmError6(
+        `${label}: ${errorDetail4(rawJson)}`,
+        temporary ? "UPSTREAM_TEMPORARY" : "QUOTA_EXCEEDED"
+      );
     }
     const snippet = rawSnippet.trim();
     if (snippet.length > 0) {
@@ -43061,8 +43070,8 @@ function raccoonHeaders(credential, opts = {}) {
     Accept: "application/json",
     "Content-Type": "application/json",
     Authorization: `Bearer ${credential.access_token}`,
-    // 个人账号为空串；客户端总是发送该头
-    "X-Org-Code": credential.office_identity ?? "",
+    // 个人账号可以省略组织头，官方客户端只在企业账号发送它。
+    ...typeof credential.office_identity === "string" && credential.office_identity.trim().length > 0 ? { "X-Org-Code": credential.office_identity.trim() } : {},
     "X-Raccoon-Language": "zh"
   };
   if (opts.platform !== void 0 && opts.platform.length > 0) {
@@ -43155,6 +43164,7 @@ var RACCOON = {
   apiBase: RACCOON_API_BASE,
   authApiPrefix: "/api/web/auth/v1",
   llmApiPrefix: "/api/web/llm/v2",
+  llmApiV1Prefix: "/api/web/llm/v1",
   pointsApiPrefix: "/api/web/points/v1",
   desktopApiPrefix: "/api/web/desktop/v1",
   userAgent: "Raccoon Work/1.0.35 (Windows)",
@@ -43172,8 +43182,12 @@ var RACCOON = {
 
 // vendor/channel-pack/src/raccoon-adapter.ts
 function isQuotaError(data) {
-  const error = typeof data.error === "object" && data.error !== null ? data.error : data;
-  return String(error.code ?? data.code) === "402" || String(error.code ?? data.code) === "200109" || /积分不足|余额不足|异常调用|非官方客户端|insufficient[_\s]+(?:points|balance|credits)/i.test(
+  const root = data !== null && typeof data === "object" ? data : {};
+  const error = typeof root.error === "object" && root.error !== null ? root.error : root;
+  // 200109（异常调用/非官方客户端）是上游的临时风控裁定，不等于积分耗尽。
+  // 它必须走临时换号路径，不能写入 modelRateLimits，否则一次网络抖动或
+  // 客户端指纹误判会把账号固定锁成数小时，并在下一次请求报「所有账号限流」。
+  return String(error.code ?? root.code) === "402" || /积分不足|余额不足|insufficient[_\s]+(?:points|balance|credits)/i.test(
     String(error.message ?? error.msg ?? "")
   );
 }
@@ -43183,11 +43197,155 @@ function isRaccoonTemporaryRestriction(data) {
     String(error.message ?? error.msg ?? "")
   );
 }
-var RACCOON_RESTRICTION_COOLDOWN_MS = 3 * 60 * 60 * 1e3;
-function raccoonThinkingExtraBody(effort) {
+function raccoonThinkingLevel(effort) {
   if (effort === void 0 || effort.length === 0) return void 0;
-  const type = effort === RACCOON_EFFORT_OFF ? "disabled" : "enabled";
-  return { thinking: { type } };
+  // Raccoon official clients send this top-level field. The adapter exposes
+  // the two stable DSH choices and maps them to the server's supported levels.
+  return effort === RACCOON_EFFORT_OFF ? "level_1" : "level_5";
+}
+function raccoonTransientHttpStatus(status) {
+  return status === 408 || status === 425 || status === 429 || status >= 500 && status <= 599;
+}
+function raccoonOfficialChatHeaders(credential, product, sessionId) {
+  const headers = {
+    "Content-Type": "application/json",
+    Accept: "application/json",
+    "User-Agent": "AsyncOpenAI/Python 2.8.0",
+    "X-Stainless-Lang": "python",
+    "X-Stainless-Package-Version": "2.8.0",
+    "X-Stainless-OS": "Windows",
+    "X-Stainless-Arch": "x64",
+    "X-Stainless-Runtime": "CPython",
+    "X-Stainless-Runtime-Version": "3.12.13",
+    Authorization: `Bearer ${credential.access_token}`,
+    "X-Stainless-Async": "async:asyncio",
+    "X-RACCOON-Session-ID": sessionId,
+    "X-RACCOON-Turn-ID": crypto.randomUUID(),
+    "X-RACCOON-Title": "codex",
+    "X-RACCOON-Call-Kind": "main",
+    "x-client-name": "@raccoon/office-desktop",
+    "x-client-platform": "desktop-windows-x64",
+    "x-client-version": "v1.1.9",
+    "x-client-os-version": process.env.RACCOON_CLIENT_OS_VERSION ?? "10.0.22631",
+    "x-client-channel": "official",
+    "X-Stainless-Retry-Count": "0",
+    "X-Stainless-Read-Timeout": "1200.0"
+  };
+  const orgCode = typeof credential.office_identity === "string" ? credential.office_identity.trim() : "";
+  if (orgCode.length > 0) headers["X-Org-Code"] = orgCode;
+  return headers;
+}
+function raccoonJsonText(value) {
+  if (typeof value === "string") return value;
+  if (!Array.isArray(value)) return "";
+  return value.map((part) => typeof part === "string" ? part : typeof part?.text === "string" ? part.text : "").join("");
+}
+function raccoonPayloadMessage(payload) {
+  const error = typeof payload?.error === "object" && payload.error !== null ? payload.error : payload ?? {};
+  return String(error.message ?? error.msg ?? payload?.message ?? payload?.msg ?? "unknown upstream response");
+}
+function shouldRaccoonV1Fallback(error) {
+  return error instanceof LlmError11 && [
+    "UPSTREAM_TEMPORARY",
+    "TRANSPORT",
+    "RATE_LIMIT",
+    "SERVER",
+    "EMPTY_RESPONSE"
+  ].includes(error.code);
+}
+async function* consumeRaccoonJson(response, options) {
+  let payload;
+  try {
+    payload = await response.json();
+  } catch (error) {
+    throw new LlmError11(
+      `raccoon: v1 response JSON parse failed: ${error instanceof Error ? error.message : String(error)}`,
+      "UPSTREAM_TEMPORARY",
+      { cause: error, status: response.status }
+    );
+  }
+  if (isRaccoonTemporaryRestriction(payload)) {
+    throw new LlmError11(
+      `raccoon: upstream temporary restriction (no account cooldown): ${raccoonPayloadMessage(payload)}`,
+      "UPSTREAM_TEMPORARY",
+      { status: response.status }
+    );
+  }
+  if (isQuotaError(payload)) {
+    throw new LlmError11(`raccoon: ${raccoonPayloadMessage(payload)}`, "QUOTA_EXCEEDED", { status: response.status });
+  }
+  const choice = payload?.choices?.[0];
+  const message = choice?.message;
+  if (message === void 0 || message === null || typeof message !== "object") {
+    throw new LlmError11(`raccoon: ${raccoonPayloadMessage(payload)}`, "SERVER", { status: response.status });
+  }
+  let nextIndex = 0;
+  let blockCount = 0;
+  const reasoning = raccoonJsonText(message.reasoning_content ?? message.reasoning);
+  if (reasoning.length > 0) {
+    const index = nextIndex++;
+    yield { type: "block-start", index, blockType: "reasoning" };
+    yield { type: "reasoning-delta", index, text: reasoning };
+    yield { type: "block-end", index, block: { type: "reasoning", text: reasoning } };
+    blockCount += 1;
+  }
+  const text = raccoonJsonText(message.content);
+  if (text.length > 0) {
+    const index = nextIndex++;
+    yield { type: "block-start", index, blockType: "text" };
+    yield { type: "text-delta", index, text };
+    yield { type: "block-end", index, block: { type: "text", text } };
+    blockCount += 1;
+  }
+  const toolCalls = Array.isArray(message.tool_calls) ? message.tool_calls : [];
+  let toolCount = 0;
+  for (const [index, call] of toolCalls.entries()) {
+    const name = typeof call?.function?.name === "string" ? call.function.name : "";
+    if (!hasUsableToolName(name)) continue;
+    const id = typeof call.id === "string" && call.id.length > 0 ? call.id : `call_${index}`;
+    const rawArguments = typeof call.function?.arguments === "string"
+      ? call.function.arguments
+      : call.function?.arguments === void 0 ? "" : JSON.stringify(call.function.arguments);
+    yield { type: "block-start", index: nextIndex, blockType: "tool-call" };
+    yield {
+      type: "tool-call-delta",
+      index: nextIndex,
+      id,
+      name,
+      argumentsDelta: rawArguments
+    };
+    yield {
+      type: "block-end",
+      index: nextIndex,
+      block: {
+        type: "tool-call",
+        id,
+        name,
+        arguments: isTruncatedArguments(rawArguments) ? rawArguments : normalizeToolArguments(rawArguments)
+      }
+    };
+    nextIndex += 1;
+    toolCount += 1;
+    blockCount += 1;
+  }
+  if (payload.usage !== void 0) {
+    const usage = payload.usage ?? {};
+    const promptTokens = usage.prompt_tokens ?? 0;
+    const cachedTokens = usage.prompt_tokens_details?.cached_tokens ?? usage.prompt_cache_hit_tokens ?? 0;
+    const reasoningTokens = usage.completion_tokens_details?.reasoning_tokens;
+    yield {
+      type: "usage",
+      usage: {
+        inputTokens: cachedTokens > 0 ? promptTokens - cachedTokens : promptTokens,
+        outputTokens: usage.completion_tokens ?? 0,
+        ...cachedTokens > 0 ? { cacheReadTokens: cachedTokens } : {},
+        ...reasoningTokens !== void 0 && reasoningTokens > 0 ? { reasoningTokens } : {}
+      }
+    };
+  }
+  const finishReason = choice.finish_reason;
+  const reason = finishReason === "length" ? { kind: "max-tokens" } : finishReason === "tool_calls" || toolCount > 0 ? { kind: "tool-calls" } : { kind: "stop" };
+  yield { type: "finish", reason: resolveEmptyResponseReason(reason, blockCount) };
 }
 function raccoonReasoningInfo() {
   const efforts = RACCOON_REASONING_EFFORTS.map((id) => ({
@@ -43216,12 +43374,15 @@ var RaccoonAdapter = class extends LlmAdapter8 {
     this.options = options;
     this.product = options.product ?? RACCOON;
     this.fetchImpl = options.fetchImpl ?? fetch;
+    this.sessionId = options.sessionId ?? `sess-0-${crypto.randomUUID().replace(/-/g, "").slice(0, 8)}`;
     this.fallbackIndex = new Map(this.product.fallbackModels.map((model) => [model.id, model]));
   }
   product;
   fetchImpl;
   /** 兜底模型索引（id → 条目）。 */
   fallbackIndex;
+  /** Stable session id; each HTTP attempt gets a fresh turn id. */
+  sessionId;
   /** 远端模型缓存；未拉取时为 undefined。 */
   remoteModels;
   /** 目录加载闸门：并发去重 + 失败/空结果冷却（见 `remote-catalog-gate.ts`）。 */
@@ -43355,16 +43516,14 @@ var RaccoonAdapter = class extends LlmAdapter8 {
     }
     const messages = serializeMessages4(options.messages, imageUrls);
     const wireMessages = options.system !== void 0 && options.system.length > 0 ? [{ role: "system", content: options.system }, ...messages] : messages;
-    const thinking = raccoonThinkingExtraBody(options.reasoningEffort);
-    const buildBody = () => JSON.stringify({
+    const thinkingLevel = raccoonThinkingLevel(options.reasoningEffort);
+    const buildBody = (stream) => JSON.stringify({
       model: options.model,
       messages: wireMessages,
-      stream: true,
+      stream,
       ...options.maxTokens !== void 0 ? { max_tokens: options.maxTokens } : {},
       ...options.temperature !== void 0 ? { temperature: options.temperature } : {},
       ...options.stop !== void 0 && options.stop.length > 0 ? { stop: options.stop } : {},
-      // ⚠️ tools 必须真的下发到请求体**顶层**：Qoder/TRAE 都因漏发而让模型
-      // 在正文里臆造 XML 工具调用，harness 认不出 → 任务终止。
       ...options.tools !== void 0 && options.tools.length > 0 ? {
         tools: options.tools.map((tool) => ({
           type: "function",
@@ -43375,26 +43534,17 @@ var RaccoonAdapter = class extends LlmAdapter8 {
           }
         }))
       } : {},
-      // 思考档位（开 / 关）。⚠️ **必须在 `extra_body` 内** —— 实测放顶层会被忽略
-      //（连非法值都不报错）。不传档位时不发该字段，保持服务端默认（= 开）。
-      ...thinking !== void 0 ? { extra_body: thinking } : {}
+      ...thinkingLevel !== void 0 ? { raccoon_thinking_level: thinkingLevel } : {}
     });
-    const headers = () => ({
-      Accept: "text/event-stream",
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${credential?.access_token ?? ""}`,
-      "X-Org-Code": credential?.office_identity ?? "",
-      "X-Raccoon-Language": "zh",
-      "X-Client-Platform": this.product.clientPlatform
-    });
-    const send = async () => {
+    const send = async (mode) => {
       try {
+        const prefix = mode === "v1" ? (this.product.llmApiV1Prefix ?? "/api/web/llm/v1") : this.product.llmApiPrefix;
         return await this.fetchImpl(
-          `${this.product.apiBase}${this.product.llmApiPrefix}/chat/completions`,
+          `${this.product.apiBase}${prefix}/chat/completions`,
           {
             method: "POST",
-            headers: headers(),
-            body: buildBody(),
+            headers: raccoonOfficialChatHeaders(credential, this.product, this.sessionId),
+            body: buildBody(mode !== "v1"),
             signal: options.signal
           }
         );
@@ -43416,50 +43566,87 @@ var RaccoonAdapter = class extends LlmAdapter8 {
       let emitted = false;
       let temporaryRestriction = false;
       try {
-        let response = await send();
-        if (response.status === 401 || response.status === 403) {
-          await response.body?.cancel();
-          const refreshed = await this.options.refresh(accountId || void 0) ?? await this.options.resolveCredential(options.model);
-          if (refreshed === void 0 || refreshed.access_token.length === 0) {
-            throw new LlmError11("raccoon: credential expired and refresh failed", "AUTH", { status: response.status });
-          }
-          credential = refreshed;
-          response = await send();
-        }
-        if (!response.ok) {
-          const errorText = await response.text().catch(() => "");
-          let quota = response.status === 402;
+        let mode = "v2";
+        let fallbackAttempted = false;
+        for (;;) {
           try {
-            const payload = JSON.parse(errorText);
-            temporaryRestriction = isRaccoonTemporaryRestriction(payload);
-            quota ||= isQuotaError(payload) || temporaryRestriction;
-          } catch {
+            let response = await send(mode);
+            if (response.status === 401 || response.status === 403) {
+              // 200109 can arrive as HTTP 403. Inspect it before refreshing so a
+              // temporary upstream restriction does not trigger another login-shaped request.
+              const authErrorText = await response.text().catch(() => "");
+              let authErrorPayload;
+              try {
+                authErrorPayload = JSON.parse(authErrorText);
+              } catch {
+              }
+              if (isRaccoonTemporaryRestriction(authErrorPayload)) {
+                temporaryRestriction = true;
+                throw new LlmError11(
+                  `raccoon: upstream temporary response (no account cooldown): ${errorDetail4(authErrorText)}`,
+                  "UPSTREAM_TEMPORARY",
+                  { status: response.status }
+                );
+              }
+              const refreshed = await this.options.refresh(accountId || void 0) ?? await this.options.resolveCredential(options.model);
+              if (refreshed === void 0 || refreshed.access_token.length === 0) {
+                throw new LlmError11("raccoon: credential expired and refresh failed", "AUTH", { status: response.status });
+              }
+              credential = refreshed;
+              response = await send(mode);
+            }
+            if (!response.ok) {
+              const errorText = await response.text().catch(() => "");
+              let quota = response.status === 402;
+              let transient = raccoonTransientHttpStatus(response.status);
+              try {
+                const payload = JSON.parse(errorText);
+                transient ||= isRaccoonTemporaryRestriction(payload);
+                quota ||= isQuotaError(payload);
+              } catch {
+              }
+              temporaryRestriction = transient;
+              throw new LlmError11(
+                `raccoon: ${transient ? "upstream temporary response (no account cooldown): " : ""}${errorDetail4(errorText)}`,
+                transient ? "UPSTREAM_TEMPORARY"
+                  : quota ? "QUOTA_EXCEEDED" : httpErrorCode4(response.status),
+                { status: response.status }
+              );
+            }
+            const chunks = mode === "v1"
+              ? consumeRaccoonJson(response, { signal: options.signal })
+              : consumeOpenAiSse(response, { signal: options.signal }, {
+                label: "raccoon",
+                firstTokenTimeoutMs: resolveFirstTokenTimeoutMs8(),
+                chunkTimeoutMs: resolveChunkTimeoutMs8(),
+                isQuotaError,
+                isTemporaryError: isRaccoonTemporaryRestriction,
+                ...options.maxTokens === void 0 ? {} : { maxTokens: options.maxTokens }
+              });
+            for await (const chunk of chunks) {
+              emitted = true;
+              yield chunk;
+            }
+            return;
+          } catch (error) {
+            if (mode === "v2" && !fallbackAttempted && !emitted && shouldRaccoonV1Fallback(error)) {
+              fallbackAttempted = true;
+              mode = "v1";
+              continue;
+            }
+            throw error;
           }
-          throw new LlmError11(
-            `raccoon: ${errorDetail4(errorText)}`,
-            quota ? "QUOTA_EXCEEDED" : httpErrorCode4(response.status),
-            { status: response.status }
-          );
         }
-        for await (const chunk of consumeOpenAiSse(response, { signal: options.signal }, {
-          label: "raccoon",
-          firstTokenTimeoutMs: resolveFirstTokenTimeoutMs8(),
-          chunkTimeoutMs: resolveChunkTimeoutMs8(),
-          isQuotaError,
-          ...options.maxTokens === void 0 ? {} : { maxTokens: options.maxTokens }
-        })) {
-          emitted = true;
-          yield chunk;
-        }
-        return;
       } catch (error) {
-        if (options.signal?.aborted || !(error instanceof LlmError11) || error.code !== "QUOTA_EXCEEDED") throw error;
-        temporaryRestriction ||= /200109|异常调用|非官方客户端|temporary restriction|unofficial client/i.test(error.message ?? "");
-        if (accountId) {
-          const resetAt = temporaryRestriction
-            ? Date.now() + RACCOON_RESTRICTION_COOLDOWN_MS
-            : nextUtc8DayStartMs();
-          await this.options.accountPool?.updateModelRateLimit(accountId, options.model, resetAt);
+        const retryable = error instanceof LlmError11 &&
+          ["QUOTA_EXCEEDED", "UPSTREAM_TEMPORARY", "TRANSPORT", "RATE_LIMIT"].includes(error.code);
+        if (options.signal?.aborted || !retryable) throw error;
+        temporaryRestriction ||= error.code === "UPSTREAM_TEMPORARY" ||
+          /200109|异常调用|非官方客户端|temporary restriction|unofficial client/i.test(error.message ?? "");
+        // 只有明确的积分耗尽才写持久化额度标记。临时风控、HTTP 429 和传输
+        // 中断均不改变账号状态，避免把短暂异常变成跨重启的「限流账号」。
+        if (accountId && !temporaryRestriction && error.code === "QUOTA_EXCEEDED") {
+          await this.options.accountPool?.updateModelRateLimit(accountId, options.model, nextUtc8DayStartMs());
         }
         if (emitted || attempt === 2 || this.options.nextAccount === void 0) throw error;
         const next = await this.options.nextAccount(options.model, tried);
@@ -69142,12 +69329,22 @@ function apply(ctx, config = {}) {
   const raccoonAdapter = registerRaccoonLlm(ctx, {
     credentialRef: credentialRef16(RACCOON.defaultCredentialRef),
     resolveCredential: async (modelId) => {
-      const available2 = await pool.getAvailableAccount(RACCOON.id, modelId ?? "");
+      // Prefer accounts without a real quota mark. If every account carries an
+      // old mark, probe one enabled account anyway so a transient upstream
+      // restriction cannot become a permanent local lockout.
+      let available2 = await pool.getAvailableAccount(RACCOON.id, modelId ?? "");
+      if (!available2 && (modelId ?? "").length > 0) {
+        available2 = await pool.getAvailableAccount(RACCOON.id, "");
+      }
       if (available2) {
         reportLedgerAccount(RACCOON.id, available2.entry.id);
         return available2.credential;
       }
-      throwIfAllAccountsRateLimited(RACCOON, modelId);
+      // Raccoon 200109 and transient transport failures are upstream
+      // restrictions, not account quota. Do not turn stale modelRateLimits
+      // into a pre-request "all accounts limited" verdict. A real request
+      // decides whether the account is usable and the catch path records only
+      // explicit quota exhaustion.
       const resolved = await ctx.credentials.resolve(credentialRef16(RACCOON.defaultCredentialRef));
       if (!resolved) return void 0;
       try {
@@ -69166,7 +69363,10 @@ function apply(ctx, config = {}) {
       return JSON.parse(resolved.value);
     },
     nextAccount: async (modelId, tried) => {
-      const next = await pool.getAvailableAccount(RACCOON.id, modelId, tried);
+      let next = await pool.getAvailableAccount(RACCOON.id, modelId, tried);
+      if (!next && modelId.length > 0) {
+        next = await pool.getAvailableAccount(RACCOON.id, "", tried);
+      }
       if (!next) return void 0;
       reportLedgerAccount(RACCOON.id, next.entry.id);
       return { accountId: next.entry.id, credential: next.credential };
