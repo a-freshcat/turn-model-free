@@ -491,6 +491,20 @@ def live_rate_limits(entry: dict, now_ms: int) -> dict[str, float]:
     return out
 
 
+def rate_limit_details(limits: dict[str, float], now_ms: int) -> list[dict[str, Any]]:
+    """将账号级模型限额转换成统一的、可倒计时的展示字段。"""
+    details = []
+    for model, reset_at_ms in limits.items():
+        remaining = max(0, math.ceil((reset_at_ms - now_ms) / 1000))
+        details.append({
+            "model": model,
+            "reset_at_ms": reset_at_ms,
+            "reset_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(reset_at_ms / 1000)),
+            "remaining_seconds": remaining,
+        })
+    return sorted(details, key=lambda item: (item["reset_at_ms"], item["model"]))
+
+
 def same_origin(request: Request) -> bool:
     return request.headers.get("origin") == str(request.base_url).rstrip("/")
 
@@ -985,8 +999,10 @@ class WebManager:
                 "enabled": enabled and not pending,
                 "status": status,
                 "cooldown_remaining_seconds":
-                    max(0, round((min(limits.values()) - now_ms) / 1000)) if cooling else 0,
+                    max(0, math.ceil((min(limits.values()) - now_ms) / 1000)) if cooling else 0,
+                "cooldown_until_ms": min(limits.values()) if cooling else 0,
                 "rate_limited_models": sorted(limits),
+                "rate_limit_details": rate_limit_details(limits, now_ms),
                 "expiresAt": int(entry.get("expiresAt") or 0),
                 "models": {}, "disabled_models": [],
                 "in_flight": 0, "fail_count": 0, "max_concurrency": 1,
@@ -1064,6 +1080,18 @@ class WebManager:
                     for meta in [next((r.get("model_details", {}).get(r["models"][alias], {})
                                       for r in matches if r.get("model_details", {}).get(r["models"][alias])), {})]]
 
+        if method == "raccoon.openClaim":
+            if provider != "raccoon":
+                raise ValueError("请选择 Raccoon 渠道账号")
+            if not isinstance(account_id, str) or not account_id:
+                raise ValueError("缺少 Raccoon 账号")
+            if not any(row.get("id") == account_id for row in await self.plugin_accounts("raccoon")):
+                raise ValueError("Raccoon 账号不存在")
+            try:
+                value = await self.bridge.call("raccoon.openClaim", {"accountId": account_id}, attempts=1)
+            except BridgeError as exc:
+                raise ValueError(f"打开 Raccoon 账号页失败：{exc}") from None
+            return value or {"ok": True}
         if method == "account.routing":
             mode = payload.get("mode")
             if provider is None or mode not in ("original", "balanced", "preferred"):

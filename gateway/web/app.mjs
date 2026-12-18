@@ -253,7 +253,7 @@ async function switchView(targetView, targetAccount = '') {
     if (tabQuota) tabQuota.classList.add('active')
 
     try {
-      const { loadQuota, setQuotaAccount } = await import('/assets/quota.mjs?v=20261106-spa7')
+      const { loadQuota, setQuotaAccount } = await import('/assets/quota.mjs?v=raccoon-quota-20261219')
       if (targetAccount) {
         setQuotaAccount(targetAccount)
       }

@@ -21,6 +21,9 @@
 - **TRAE 国内版修复**：新登录生成的设备标识改为官方客户端形态（15 位数字 `device_id` + 64 位十六进制 `machine_id`），解决上游返回 4011「requests have exceeded the rate limit」、网关却误报 `trae: no usable credential; log in first` 的问题；已有本地 TRAE 账号凭证已同步迁移。
 - **商汤 Raccoon 每日签到**：恢复本地 Raccoon 账号展示，并新增 `credits.status` / `credits.claimAll` 的 Raccoon 分支（`setting_info.daily_point_claim` → `daily-claim/prepare` → `daily-claim`）；每日 300 积分，2026-12 起上游要求网页端手动过阿里云滑块，纯接口领取被拦截时会如实提示去网页端领取。
 - **Raccoon 请求兼容**：使用官方客户端请求头和顶层思维档位，v2 流式异常时降级到 v1 非流式；网络波动和 200109 不再写入本地账号限流。
+- **Raccoon 网页领取入口**：账号卡片按当前目标账号的已保存凭据启动独立临时浏览器会话并打开官方领取页，无需用户再次登录；完成阿里云滑块和每日积分领取后可刷新状态与余额。
+- **CodeArts 配额换号**：明确的额度耗尽响应会按模型标记当前账号，带本轮尝试集合切换到仍有额度的账号，并在全部耗尽时报告下次重置时间。
+- **统一限额倒计时**：账号 API 保留逐模型解禁时间，控制台与配额页显示本地倒计时、受限模型和 UTC+8 来源时间。
 
 ---
 

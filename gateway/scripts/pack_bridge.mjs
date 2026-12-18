@@ -14,9 +14,9 @@
 // pack.js 随网关包分发（gateway/vendor/channel-pack/），也可用 DSH_PACK_HOME 指定。本进程只读它，不改任何文件；
 // 裸包名 @deepseek-ai/* 通过 pack_loader.mjs 的解析钩子指向 DSH app 自带实现。
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import { existsSync, readFileSync } from 'node:fs'
+import { mkdtempSync, existsSync, readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
-import { homedir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import net from 'node:net'
 import path from 'node:path'
 import readline from 'node:readline'
@@ -444,6 +444,175 @@ async function qoderCheckinStatus(token, product) {
   }
 }
 
+const RACCOON_CLAIM_URL = 'https://xiaohuanxiong.com/work'
+const RACCOON_BROWSER_TIMEOUT_MS = 12000
+
+function raccoonBrowserPath() {
+  const configured = process.env.RACCOON_BROWSER_PATH
+  if (configured && existsSync(configured)) return configured
+  const candidates = process.platform === 'win32'
+    ? [
+        'C:/Program Files/Google/Chrome/Application/chrome.exe',
+        'C:/Program Files (x86)/Google/Chrome/Application/chrome.exe',
+        'C:/Program Files/Microsoft/Edge/Application/msedge.exe',
+        'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
+      ]
+    : ['google-chrome', 'chromium', 'chromium-browser', 'microsoft-edge']
+  return candidates.find(candidate => process.platform !== 'win32' || existsSync(candidate))
+}
+
+function sleep(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms))
+}
+
+async function raccoonDevtoolsPort(profile) {
+  const marker = path.join(profile, 'DevToolsActivePort')
+  for (let attempt = 0; attempt < 120; attempt += 1) {
+    try {
+      const port = Number(readFileSync(marker, 'utf8').split(/\r?\n/, 1)[0])
+      if (Number.isInteger(port) && port > 0 && port < 65536) return port
+    } catch {
+      // Chrome writes DevToolsActivePort after the process starts.
+    }
+    await sleep(100)
+  }
+  throw new Error('Raccoon 浏览器调试端口未就绪')
+}
+
+async function raccoonDevtoolsTarget(port) {
+  for (let attempt = 0; attempt < 40; attempt += 1) {
+    try {
+      const response = await fetch(`http://127.0.0.1:${port}/json/list`, {
+        signal: AbortSignal.timeout(1000),
+      })
+      if (response.ok) {
+        const targets = await response.json()
+        const page = targets.find(item => item?.type === 'page' && item.webSocketDebuggerUrl)
+        if (page) return page
+      }
+    } catch {
+      // The DevTools HTTP endpoint can lag behind the marker file by a moment.
+    }
+    await sleep(100)
+  }
+  throw new Error('Raccoon 浏览器页面未就绪')
+}
+
+async function raccoonCdp(url) {
+  if (typeof globalThis.WebSocket !== 'function') {
+    throw new Error('当前 Node 运行时没有 WebSocket，无法打开 Raccoon 账号页')
+  }
+  const socket = new globalThis.WebSocket(url)
+  const pending = new Map()
+  let sequence = 0
+  let opened = false
+  const failPending = (error) => {
+    for (const { reject } of pending.values()) reject(error)
+    pending.clear()
+  }
+  socket.addEventListener('message', event => {
+    try {
+      const message = JSON.parse(String(event.data))
+      const entry = pending.get(message.id)
+      if (!entry) return
+      pending.delete(message.id)
+      if (message.error) entry.reject(new Error(String(message.error.message || 'DevTools 调用失败')))
+      else entry.resolve(message.result || {})
+    } catch {
+      // Ignore DevTools events that are not responses to a request.
+    }
+  })
+  socket.addEventListener('error', () => failPending(new Error('Raccoon 浏览器连接失败')))
+  socket.addEventListener('close', () => failPending(new Error('Raccoon 浏览器连接已关闭')))
+  await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('Raccoon 浏览器连接超时')), RACCOON_BROWSER_TIMEOUT_MS)
+    socket.addEventListener('open', () => {
+      clearTimeout(timer)
+      opened = true
+      resolve()
+    }, { once: true })
+    socket.addEventListener('error', () => {
+      clearTimeout(timer)
+      reject(new Error('Raccoon 浏览器连接失败'))
+    }, { once: true })
+  })
+  const call = (method, params = {}) => new Promise((resolve, reject) => {
+    if (!opened) { reject(new Error('Raccoon 浏览器连接未打开')); return }
+    const id = ++sequence
+    const timer = setTimeout(() => {
+      pending.delete(id)
+      reject(new Error(`DevTools ${method} 超时`))
+    }, RACCOON_BROWSER_TIMEOUT_MS)
+    pending.set(id, {
+      resolve: value => { clearTimeout(timer); resolve(value) },
+      reject: error => { clearTimeout(timer); reject(error) },
+    })
+    socket.send(JSON.stringify({ id, method, params }))
+  })
+  return { call, close: () => socket.close() }
+}
+
+async function openRaccoonClaim(payload) {
+  if (credentialsReady === 'unavailable' || credentialsReady.startsWith('memory-fallback:')) {
+    throw new Error('账号凭据存储不可用，无法打开指定 Raccoon 账号')
+  }
+  const accountId = payload?.accountId
+  if (typeof accountId !== 'string' || accountId === '') throw new Error('缺少 Raccoon 账号')
+  const listed = await rpc('account.list', { provider: 'raccoon' })
+  const account = (listed?.accounts ?? []).find(row => row?.id === accountId)
+  if (!account || typeof account.credentialRef !== 'string' || account.credentialRef === '') {
+    throw new Error('Raccoon 账号不存在或没有凭据')
+  }
+  const resolved = await ctx.credentials.resolve(account.credentialRef)
+  let credential
+  try { credential = JSON.parse(resolved?.value ?? '') } catch { throw new Error('Raccoon 账号凭据格式无效') }
+  const accessToken = credential?.access_token ?? credential?.accessToken
+  if (typeof accessToken !== 'string' || accessToken === '') throw new Error('Raccoon 账号没有可用令牌')
+  const browser = raccoonBrowserPath()
+  if (!browser) throw new Error('找不到 Chrome 或 Edge，请设置 RACCOON_BROWSER_PATH')
+
+  const profile = mkdtempSync(path.join(tmpdir(), 'tmf-raccoon-'))
+  const child = spawn(browser, [
+    '--remote-debugging-port=0',
+    `--user-data-dir=${profile}`,
+    '--no-first-run',
+    '--no-default-browser-check',
+    '--window-size=1400,950',
+    '--lang=zh-CN',
+    'about:blank',
+  ], { stdio: 'ignore', detached: true, windowsHide: false })
+  child.unref?.()
+  const port = await raccoonDevtoolsPort(profile)
+  const target = await raccoonDevtoolsTarget(port)
+  const cdp = await raccoonCdp(target.webSocketDebuggerUrl)
+  try {
+    await cdp.call('Page.enable')
+    await cdp.call('Network.enable')
+    await cdp.call('Page.navigate', { url: 'https://xiaohuanxiong.com/' })
+    await sleep(700)
+    const cookies = [
+      ['xhx_token', accessToken],
+      ['raccoon_token', accessToken],
+      ['raccoon_refresh_token', credential?.refresh_token ?? credential?.refreshToken ?? ''],
+      ['user_id', String(credential?.user_id ?? credential?.userId ?? '')],
+      ['user_name', String(credential?.nickname ?? account.nickname ?? '')],
+    ]
+    for (const [name, value] of cookies) {
+      if (value === '') continue
+      const result = await cdp.call('Network.setCookie', {
+        name, value, domain: '.xiaohuanxiong.com', path: '/', secure: true,
+      })
+      if (result.success === false) throw new Error(`Raccoon 账号会话写入失败（${name}）`)
+    }
+    await cdp.call('Page.navigate', { url: RACCOON_CLAIM_URL })
+    await sleep(900)
+    await cdp.call('Page.bringToFront')
+  } finally {
+    cdp.close()
+  }
+  return { ok: true, accountId, nickname: account.nickname || credential?.nickname || '', url: RACCOON_CLAIM_URL }
+}
+
 const handlers = {
   async ping() {
     return { channels: CHANNELS, bridge: 'pack', pack: PACK }
@@ -556,6 +725,9 @@ const handlers = {
   async 'account.list'(payload) {
     const value = await rpc('account.list', { provider: PACK_PROVIDER(payload?.provider ?? '') })
     return value
+  },
+  async 'raccoon.openClaim'(payload) {
+    return await openRaccoonClaim(payload)
   },
   async 'account.delete'(payload) {
     return await rpc('account.delete', { accountId: payload?.accountId })

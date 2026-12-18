@@ -429,20 +429,42 @@ function displayAccountName(account, idx = 0) {
   return raw
 }
 
-function buildStatusBadge(account) {
-  const st = account.status || 'active'
-  if (st === 'active') return el('span', 'status-pill ok', '正常')
-  if (st === 'disabled') return el('span', 'status-pill paused', '暂停')
-  if (st === 'reauth') return el('span', 'status-pill err', '需重登')
-  const sec = account.cooldown_remaining_seconds
-  // 秒数只在短冷却里可读。上游 403/11140 写的是 30 分钟冷却，1800s 这种写法
-  // 用户得自己换算；超过两分钟就换成分钟。
-  const text = sec ? (sec >= 120 ? `冷却 ${Math.ceil(sec / 60)} 分钟` : `冷却 ${sec}s`) : '冷却中'
-  const badge = el('span', 'status-pill warn', text)
-  const models = account.rate_limited_models
-  if (Array.isArray(models) && models.length) {
-    badge.title = `受限/限流的模型：${models.join('、')}`
+function cooldownInfo(account, now = Date.now()) {
+  const raw = Array.isArray(account.rate_limit_details) ? account.rate_limit_details : []
+  const details = raw.map(item => {
+    const resetAtMs = Number(item?.reset_at_ms ?? item?.resetAtMs ?? Date.parse(item?.reset_at || ""))
+    const model = typeof item?.model === "string" ? item.model : ""
+    return { model, resetAtMs }
+  }).filter(item => Number.isFinite(item.resetAtMs) && item.resetAtMs > now)
+  const fallback = Number(account.cooldown_until_ms)
+  const fallbackAt = Number.isFinite(fallback) && fallback > now ? fallback : 0
+  if (!details.length && fallbackAt > 0) {
+    for (const model of Array.isArray(account.rate_limited_models) ? account.rate_limited_models : []) {
+      if (typeof model === "string" && model) details.push({ model, resetAtMs: fallbackAt })
+    }
   }
+  details.sort((a, b) => a.resetAtMs - b.resetAtMs || a.model.localeCompare(b.model))
+  const until = details[0]?.resetAtMs || fallbackAt
+  const seconds = until > now ? Math.ceil((until - now) / 1000) : 0
+  const title = details.length
+    ? details.map(item => {
+        const local = new Date(item.resetAtMs).toLocaleString("zh-CN", { hour12: false })
+        return (item.model || "模型") + " · 解禁 " + local + "（剩余 " + Math.max(0, Math.ceil((item.resetAtMs - now) / 1000)) + " 秒，来源 UTC+8）"
+      }).join("；")
+    : (until > now ? "最早解禁 " + new Date(until).toLocaleString("zh-CN", { hour12: false }) + "（来源 UTC+8）" : "")
+  return { until, seconds, title }
+}
+
+function buildStatusBadge(account) {
+  const limit = cooldownInfo(account)
+  const st = account.status === "active" && limit.seconds > 0 ? "cooldown" : (account.status || "active")
+  if (st === "active") return el("span", "status-pill ok", "正常")
+  if (st === "disabled") return el("span", "status-pill paused", "暂停")
+  if (st === "reauth") return el("span", "status-pill err", "需重登")
+  const sec = limit.seconds || Number(account.cooldown_remaining_seconds) || 0
+  const text = sec ? (sec >= 120 ? "冷却 " + Math.ceil(sec / 60) + " 分钟" : "冷却 " + sec + "s") : "冷却中"
+  const badge = el("span", "status-pill warn", text)
+  if (limit.title) badge.title = limit.title
   return badge
 }
 
@@ -833,6 +855,10 @@ $('quota-auth-form')?.addEventListener('submit', async event => {
     $('quota-auth-error').textContent = error.message
   }
 })
+
+const cooldownTimer = setInterval(() => {
+  if (document.visibilityState !== "hidden" && accounts.some(account => cooldownInfo(account).seconds > 0)) render()
+}, 1000)
 
 export { load as loadQuota, render as renderQuota, setQuotaAccount }
 

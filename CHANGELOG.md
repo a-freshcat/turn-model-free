@@ -9,6 +9,12 @@
 - v1 响应支持文本、思考、工具调用、usage 和结束原因。
 - 200109、瞬态 HTTP 错误和传输中断不写入 `modelRateLimits`，避免网络波动被持久化成账号限流。
 
+### 维护修复（2026-12-19）
+
+- Raccoon 账号卡片按目标账号凭据打开独立临时浏览器会话和官方领取页，无需用户再次登录；完成滑块与领取后可强制刷新签到状态与余额。
+- CodeArts 识别明确的 HTTP 400 配额耗尽响应，按模型写入限额并带本轮 `tried` 集合自动切换账号。
+- 统一 `cooldown_until_ms` 与 `rate_limit_details` 字段，账号卡片和配额页显示逐模型解禁时间与动态倒计时。
+
 ### 生效说明
 
 - 需要重启 TurnModelFree 外层网关与内层渠道网关，加载新的 channel-pack。
@@ -43,7 +49,7 @@
 - 网关新增 Raccoon 每日积分领取能力：`credits.status` 读取 `GET /api/web/office/v3/setting_info` 的 `data.daily_point_claim`（`claimable` / `claimed`）映射为统一签到状态；`credits.claimAll` 走 `POST /api/web/points/v2/daily-claim/prepare` → `POST /api/web/points/v2/daily-claim`（`{claim_token, captcha_param}`），已领（1000204）按已领取收口，验证码类（1000201/1000202）与忙碌（1000208）如实返回失败原因。
 - `gateway/web_api.py` 的 `_PLUGIN_CLAIM` / `_PLUGIN_CREDIT_STATUS` 加入 `raccoon`，面板恢复显示 Raccoon 的「领取」按钮与签到状态；`gateway/web/console.mjs` 的一键领取提示同步更新。
 - 说明：2026-12 起上游把每日积分（免费版每天 300）改为网页端手动「领取积分」，并把阿里云滑块验证与领取写死在官方前端同一回调；纯 HTTP 自动领取通常会被 `1000201 captcha_invalid` 拦截。本实现保留真实领取尝试，被拦截时提示到 `https://xiaohuanxiong.com/work` 手动领取，不伪装成功；拿到有效 `RACCOON_CAPTCHA_PARAM` 环境变量时也可通过接口领取。
-- 本地状态：不自动恢复任何 Raccoon 账号条目；用户在面板中自行登录实际使用的账号后即出现并支持每日领取。
+- 本地状态：不自动恢复任何 Raccoon 账号条目；账号卡片领取入口按该账号已保存凭据启动独立临时浏览器会话，直接进入该账号的官方页面。
 - 线上探测：`https://xiaohuanxiong.com/`、`/work`、`/login` 均返回 HTTP 200（约 0.4–0.9 秒），`/api/web/auth/v1/refresh` 对空 body 返回正常参数校验错误，说明当时官网与 API 可达；用户近期网页登录异常更可能是其账号会话/上游设备风控侧问题（2026-12 起上游新增 trusted_device 绑定与异常验证），不是本地网关故障。
 - 验证：`node scripts/test-all.mjs` → PASS 51/51；`gateway/scripts/test-console-polling.mjs` → 49 项全部通过；`pytest gateway/tests/test_capabilities.py gateway/tests/test_console.py` → 30 passed；桌面网关 `provider.status` 对 raccoon 返回 `claim:true, creditStatus:true`，`credits.claimAll` 对过期凭据返回结构化失败（code=200003）。
 

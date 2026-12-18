@@ -32939,6 +32939,10 @@ function codeartsQuotaExhaustedMessage(model, resetAtMs, nowMs = Date.now()) {
   const when = formatResetIn(resetAtMs, nowMs);
   return `codearts: \u6A21\u578B ${model} \u7684\u514D\u8D39\u989D\u5EA6\uFF08benefit\uFF09\u5DF2\u7528\u5C3D\uFF0C\u9884\u8BA1 ${when}\u540E\u91CD\u7F6E\uFF08\u6309 UTC+8 \u81EA\u7136\u65E5\u7ED3\u7B97\uFF0C\u9884\u8BA1 ${new Date(resetAtMs).toISOString()}\uFF09\u3002\u53EF\u6539\u7528\u5176\u5B83\u6A21\u578B\uFF0C\u6216\u5728 Channel Pack \u7684 CodeArts \u9762\u677F\u5207\u6362/\u6DFB\u52A0\u8D26\u53F7\u3002`;
 }
+function codeartsAllQuotaExhaustedMessage(model, resetAtMs, nowMs = Date.now()) {
+  const when = formatResetIn(resetAtMs, nowMs);
+  return "codearts: 模型 " + model + " 的所有账号额度耗尽，预计 " + when + "后重置（按 UTC+8 自然日结算，预计 " + new Date(resetAtMs).toISOString() + "）。";
+}
 function isQueueError(status, body) {
   return status === 400 && (body.includes("TM.00001041") || /peak\s+usage|try\s+again\s+after|peak\s+hours/i.test(body) || /high\s+demand|too\s+many\s+requests/i.test(body));
 }
@@ -32950,7 +32954,9 @@ function isSseQueueErrorCode(code) {
   return code === "TM.00001041" || /81111|TPM|(^|[^0-9])429([^0-9]|$)|rate.?limit|too many requests|排队|限流/i.test(code);
 }
 function isSseQuotaExhaustedErrorCode(code, message2) {
-  return code.includes("4291") || /insufficient[\s_-]+quota/i.test(message2);
+  const combined = String(code ?? "") + " " + String(message2 ?? "");
+  if (/\bModelArts\.4401\b/i.test(combined)) return true;
+  return /(?:insufficient[\s_-]+quota|quota(?:\s+|\W)*(?:exhausted|depleted|used\s*up)|(?:quota|benefit).{0,32}(?:exhausted|depleted|used\s*up|用尽|用完|耗尽)|(?:额度|配额).{0,24}(?:不足|用尽|用完|耗尽))/i.test(combined);
 }
 function errorDetail(body) {
   try {
@@ -33468,7 +33474,13 @@ var CodeArtsAdapter = class extends LlmAdapter {
                 continue;
               }
             }
-            throw new LlmError2(message2, QUOTA_EXCEEDED_CODE, { status: 200 });
+            throw new LlmError2(
+              this.options.accountPool
+                ? codeartsAllQuotaExhaustedMessage(options.model, nextUtc8DayStartMs())
+                : message2,
+              QUOTA_EXCEEDED_CODE,
+              { status: 200 }
+            );
           }
           if (error instanceof SseQueueRetryError) {
           } else if (error instanceof LlmError2 && error.code === BENEFIT_NOT_FOUND_CODE && isBenefitModel && !benefitHeaderDropped) {
@@ -33531,7 +33543,13 @@ var CodeArtsAdapter = class extends LlmAdapter {
               continue;
             }
           }
-          throw new LlmError2(message2, QUOTA_EXCEEDED_CODE, { status: response.status });
+          throw new LlmError2(
+            this.options.accountPool
+              ? codeartsAllQuotaExhaustedMessage(options.model, nextUtc8DayStartMs())
+              : message2,
+            QUOTA_EXCEEDED_CODE,
+            { status: response.status }
+          );
         }
         if (this.options.accountPool && isRateLimited(errorText, response.status)) {
           const parsed = parseRateLimitError(errorText, options.model, response.status);
@@ -33542,8 +33560,13 @@ var CodeArtsAdapter = class extends LlmAdapter {
                 parsed.modelId,
                 parsed.resetTimeMs
               );
+              rateLimitTried.add(currentAccountId);
             }
-            const next = await this.options.accountPool.getAvailableAccount("codearts", options.model);
+            const next = await this.options.accountPool.getAvailableAccount(
+              "codearts",
+              options.model,
+              rateLimitTried
+            );
             if (next && !rateLimitTried.has(next.entry.id)) {
               rateLimitTried.add(next.entry.id);
               credential = next.credential;
@@ -33981,7 +34004,9 @@ function parseRateLimitError(body, currentModel, status) {
   });
   try {
     const data = JSON.parse(body);
-    const msg = typeof data.msg === "string" ? data.msg : "";
+    const nested = data.error && typeof data.error === "object" ? data.error : {};
+    const msg = [data.msg, data.message, data.error_msg, nested.message, nested.error_msg]
+      .find((value) => typeof value === "string") ?? "";
     const resetMatch = RESET_TIME_PATTERN.exec(msg);
     if (resetMatch) {
       const resetMs = Date.parse(`${resetMatch[1]} ${resetMatch[2]}`);
@@ -49024,7 +49049,9 @@ async function fetchRaccoonDailyClaimStatus(product, credential, fetcher = fetch
     checkinDates: [],
     activityName: "每日积分",
     themeName: "",
-    endTime: ""
+    endTime: "",
+    requiresBrowser: !claimed,
+    note: claimed ? "" : "需在 Raccoon 官方领取页完成阿里云滑块验证"
   };
 }
 async function claimRaccoonDailyPoints(product, credential, fetcher = fetch) {
@@ -65319,11 +65346,12 @@ function createOpenAiGateway(options) {
         return;
       }
       const policy = request2.headers["x-tmf-routing"];
-      if (policy && path2 === "/v1/chat/completions") {
+      if (policy && (path2 === "/v1/chat/completions" || path2 === "/v1/responses")) {
         let rule;
         try { rule = JSON.parse(policy); } catch { /* invalid local option */ }
         if (rule?.mode === "balanced" || (rule?.mode === "preferred" && typeof rule.accountId === "string")) {
-          void requestRouting.run({ mode: rule.mode, accountId: rule.accountId }, handleChat, request2, response);
+          const handler = path2 === "/v1/responses" ? handleResponses : handleChat;
+          void requestRouting.run({ mode: rule.mode, accountId: rule.accountId }, handler, request2, response);
           return;
         }
       }
