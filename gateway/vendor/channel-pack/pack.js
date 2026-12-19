@@ -39630,6 +39630,16 @@ function isTraeExpired(credential) {
 function isTraeRefreshable(credential) {
   return typeof credential.refresh_token === "string" && credential.refresh_token.length > 0;
 }
+function traeRequestDeviceId(credential) {
+  const current = typeof credential?.device_id === "string" ? credential.device_id.trim() : "";
+  if (/^[1-9]\d{14}$/.test(current)) return current;
+  const uid = typeof credential?.uid === "string" ? credential.uid.trim() : "";
+  // 旧账号可能保存 32 位十六进制 device_id。TRAE CN 的聊天接口要求 15 位数字，
+  // 按 uid 稳定派生可以修复旧账号，同时避免每次请求随机生成新设备指纹。
+  const replacement = uid.length > 0 ? deriveDeviceId15(uid) : generateDeviceId();
+  if (credential !== null && typeof credential === "object") credential.device_id = replacement;
+  return replacement;
+}
 function traeSOLOHeaders(credential, product, stream, machineIdGeneration = 0) {
   const headers = {
     "Content-Type": "application/json",
@@ -39653,9 +39663,7 @@ function traeSOLOHeaders(credential, product, stream, machineIdGeneration = 0) {
   if (credential.machine_id.length > 0) {
     headers["X-Machine-Id"] = deriveRotatingMachineId(credential.machine_id, machineIdGeneration);
   }
-  if (credential.device_id.length > 0) {
-    headers["X-Device-Id"] = credential.device_id;
-  }
+  headers["X-Device-Id"] = traeRequestDeviceId(credential);
   return headers;
 }
 function traeCheckinHeaders(credential, product, userId) {
@@ -40531,6 +40539,9 @@ function httpErrorCode5(status) {
 }
 function traeStreamErrorMessage(code, message2, model) {
   const base = `trae: ${message2} (code=${code})`;
+  if (code === 4011) {
+    return `${base} —— TRAE 设备标识被拒绝，已停止重复重试。请重新登录该 Trae 账号后再试`;
+  }
   if (code !== 4001) return base;
   return `${base} \u2014\u2014 \u6A21\u578B\u300C${model}\u300D\u4E0D\u88AB\u4E0A\u6E38\u63A5\u53D7\uFF1A\u5B83\u901A\u5E38\u662F\u300C\u4EC5\u53EF\u89C1\u4F46\u4E0D\u53EF\u8C03\u7528\u300D\u7684\u81EA\u5B9A\u4E49\u6A21\u578B\uFF08\u9700\u5148\u5728 TRAE IDE \u5185\u81EA\u884C\u914D\u7F6E\u4F9B\u5E94\u5546\uFF09\uFF0C\u8BF7\u6539\u7528\u6A21\u578B\u5217\u8868\u4E2D\u7684\u5176\u5B83\u6A21\u578B`;
 }
@@ -41207,6 +41218,11 @@ var TraeAdapter = class extends LlmAdapter5 {
                 case "error": {
                   if (ev.errorCode !== void 0 && ev.errorMessage !== void 0) {
                     const message2 = traeStreamErrorMessage(ev.errorCode, ev.errorMessage, options.model);
+                    if (ev.errorCode === 4011) {
+                      // 4011 在 TRAE CN 也用于拒绝旧设备指纹。让外层重试器继续
+                      // 原样重放只会重复同一个错误，直接提示重新登录或修复设备号。
+                      throw new LlmError8(message2, "AUTH", { status: 401 });
+                    }
                     if (isRotatableStreamError(ev.errorCode) && !gotAnyContent) {
                       throw new LlmError8(message2, TRAE_ROTATABLE_STREAM_ERROR);
                     }
