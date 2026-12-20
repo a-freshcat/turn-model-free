@@ -1,6 +1,6 @@
 # 本机 OpenAI Chat 网关
 
-Python 3.10+、FastAPI、Uvicorn、httpx 异步实现。支持离线模拟号池、OpenAI 兼容上游，以及 Antigravity Google OAuth 和原生请求驱动。保留 turn-model-free 原界面风格。
+Python 3.10+、FastAPI、Uvicorn、httpx 异步实现。支持离线模拟号池、OpenAI 兼容上游、Antigravity Google OAuth，以及 ChatGPT/Codex OAuth 和 Responses 驱动。保留 turn-model-free 原界面风格。
 
 ## 1. 来源与接入范围
 
@@ -18,7 +18,7 @@ Python 3.10+、FastAPI、Uvicorn、httpx 异步实现。支持离线模拟号池
   默认 UA 为本服务自己的 `local-chat-gateway/1`。
 
 当前 `openai` 驱动实际支持**已兼容 OpenAI Chat Completions 的上游**；
-`demo` 驱动完全不联网。`antigravity` 驱动使用 Google OAuth、账号模型目录和原生生成接口，复用同一路由和号池。
+`demo` 驱动完全不联网。`antigravity` 驱动使用 Google OAuth、账号模型目录和原生生成接口，`chatgpt` 驱动使用 ChatGPT OAuth、Codex Responses API 和 OpenAI Chat Completions 转换，二者复用同一路由和号池。
 
 Antigravity 候选项目、稳定性证据及尚未实测的边界见
 [源码与文档对比记录](docs/research/2026-11-05-antigravity-stability.md)。
@@ -50,6 +50,10 @@ node tests/codearts-error-detail.test.mjs
 ├── web_api.py                # 原页面 RPC 适配、账号导入、管理会话与原子保存
 ├── antigravity_auth.py       # Google PKCE OAuth、续期、模型/配额发现
 ├── antigravity_driver.py     # 原生生成协议与 OpenAI JSON/SSE 转换
+├── chatgpt_auth.py           # ChatGPT OAuth、令牌续期和 Codex 模型发现
+├── chatgpt_driver.py         # Codex Responses 与 OpenAI Chat Completions 转换
+├── chatgpt_native.py         # Rust rustls native transport loader
+├── native/codex_tls/         # reqwest + rustls 0.23.36 Python extension
 ├── antigravity_defaults.json # 公开桌面 OAuth 应用标识，可由环境变量覆盖
 ├── credential_store.py      # Windows DPAPI 凭据存储
 ├── config.py                 # 配置与凭据校验
@@ -330,7 +334,23 @@ Antigravity 刷新会在需要时续期令牌并查询模型/配额；其他未�
 401 在输出前允许一次令牌刷新；其他故障由号池冷却/换号。已输出内容后失败不重播答案。
 当前通过模拟 Google HTTP 的协议测试；尚未完成真实 Google 模型生成与长期稳定性测试。
 
-## 8. 测试与多主机部署
+## 8. ChatGPT/Codex 登录与请求
+
+1. 在渠道页打开 ChatGPT → 添加。网关使用 Codex OAuth PKCE，回调默认监听
+   `http://localhost:1455/auth/callback`，与 Codex Desktop 注册的客户端一致。也可用
+   `CHATGPT_OAUTH_CALLBACK_PORT` 指定已登记的本机回调端口。
+2. 每个账号在 `.gateway-auth/` 保存独立的 DPAPI 凭据、ChatGPT account id、模型目录和
+   `x-codex-installation-id`。请求使用独立 Cookie jar、Codex Desktop 来源头、账号头、
+   residency 头、客户端版本头和随机 request id，不复用其他账号的设备会话。
+3. ChatGPT 账号对外显示为 `chatgpt/<模型名>`。网关把 OpenAI Chat Completions 的
+   system/developer、user、工具调用和图片输入转换成 Codex Responses 请求，再把 Responses
+   SSE 转换回标准 Chat Completions JSON/SSE。上游错误只按固定类别返回，不透出令牌、请求正文
+   或上游原始错误文本。
+4. `codex_tls.pyd` 由 `scripts/build_codex_tls.ps1` 构建，使用 reqwest、rustls
+   `0.23.36` 和连接池。没有构建 native 扩展时，网关仍可用 Python HTTP 回退，
+   但正式桌面包应包含该 `.pyd`。
+
+## 9. 测试与多主机部署
 
 当前工作区：
 

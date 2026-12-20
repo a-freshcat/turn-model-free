@@ -17,6 +17,7 @@ from pathlib import Path
 import httpx
 
 from account_manager import AccountManager
+from bridge_client import BridgeError
 from config import Settings
 from demo_upstream import transport_for
 from main import app
@@ -123,6 +124,51 @@ class CapabilityTests(unittest.IsolatedAsyncioTestCase):
         response = await self.rpc("credits.balances", {"provider": "buddy"})
         self.assertEqual(response.status_code, 200)
         self.assertIn("credits.balances", [m for m, _ in seen])
+
+    async def test_qoder_checkin_status_asks_the_bridge_not_credits_status(self):
+        """Qoder 的签到状态必须走桥接的 `qoder.checkinStatus`。
+
+        为什么不能复用 `credits.status`：pack.js 对 Qoder 走默认
+        `fetchCheckinStatus`，打的是 `/v2/billing/meter/checkin-activity-status`
+        （Buddy 系端点）。Qoder 上那是 404，于是每个账号都回 `status: null`，
+        页面永远显示「未知」——签到到底可不可领，用户看不到。
+
+        Qoder 的真实判据是 `campaigns` 里有没有 `CLAIM_BENEFIT`。这条测试锁住
+        「网关调的是哪个桥接方法」，因为两个方法名都合理，改错了不会有任何报错，
+        只会静默退回「未知」。
+        """
+        seen = []
+
+        async def fake_call(method, payload=None, *, attempts=5):
+            seen.append((method, payload))
+            if method == "account.list":
+                return {"accounts": [{"id": "qodercn-x", "credentialRef": "QODERCN_ACCOUNT_X"}]}
+            if method == "qoder.checkinStatus":
+                return {"accounts": [{"accountId": "qodercn-x", "status": {
+                    "active": False, "todayCheckedIn": False, "actionRequired": True,
+                    "note": "上游未向该账号下发领取活动。"}}]}
+            raise AssertionError(f"unexpected bridge call: {method}")
+
+        self.web.bridge.call = fake_call
+        response = await self.rpc("credits.status", {"provider": "qodercn"})
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("qoder.checkinStatus", [m for m, _ in seen])
+        self.assertNotIn("credits.status", [m for m, _ in seen])
+        row = response.json()["value"]["accounts"][0]
+        self.assertEqual(row["accountId"], "qodercn-x")
+        # 原因必须透到接口上：没有它页面只能显示「不可领」而说不出为什么。
+        self.assertTrue(row["status"]["actionRequired"])
+        self.assertIn("下发", row["status"]["note"])
+
+    async def test_qoder_checkin_status_degrades_to_empty_on_bridge_failure(self):
+        """桥接挂了只应让签到态变成「未知」，不该让整次刷新失败。"""
+        async def fake_call(method, payload=None, *, attempts=5):
+            raise BridgeError("bridge down")
+
+        self.web.bridge.call = fake_call
+        response = await self.rpc("credits.status", {"provider": "qoder"})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["value"]["accounts"], [])
 
     async def test_clear_dead_names_the_real_reason(self):
         response = await self.rpc("model.clearDead", {"provider": "buddy", "modelId": "chat"})

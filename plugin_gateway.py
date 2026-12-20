@@ -1,33 +1,27 @@
-"""DSH 插件自带的 OpenAI 兼容网关（channel-pack 的 openai-gateway）。
+"""随包分发的渠道运行时（channel-pack）内置 OpenAI 兼容网关的本地适配。
 
-为什么要用它而不是自己实现 12 家的推理协议
-------------------------------------------
-`dsh-our-free-model` 的 channel-pack 除了登录，还内置了一个 OpenAI 兼容网关：
-它已经实现了 13 家渠道的请求构造、模型目录、限流与重试。网关若自己再实现一遍，
-等于把同一份协议维护两遍，并且从此要跟着厂商改两次。
-
-所以这里只做**发现 + 代理**：
+为什么复用渠道运行时的推理网关
+------------------------------
+随包分发的 channel-pack 除登录、账号与积分管理外，还内置了一个 OpenAI 兼容网关：
+它已经实现了各渠道的请求构造、模型目录、限流、重试与账号优先路由。
+所以 Python 网关这里只做**发现 + 代理 + 本机路由策略注入**：
   - 密钥来自 `<dsh_home>/openai-gateway/api-key`（插件自己生成，43 字符 base64url）；
   - 地址默认 `127.0.0.1:8326`，可用 `DSH_OPENAI_GATEWAY_PORT` 覆盖；
-  - 探不到就明确说「插件网关没在运行」，不假装成功。
+  - 探不到就明确说「渠道网关没在运行」，不假装成功。
 
-这样 12 家渠道的账号、凭据、模型与对话全部由插件负责，网关只提供 Antigravity
-的原生实现和统一入口。
+渠道账号、凭据、模型与对话由随包分发的渠道运行时负责，网关统一提供 Antigravity
+与 Gemini API Key 的原生实现以及对外统一入口。
 """
 
 from __future__ import annotations
 
 import json
-import logging
 import os
 import re
-from dataclasses import dataclass
 from pathlib import Path
 
 import httpx
 import anyio
-
-from upstream_client import UNAPPROVED
 
 DEFAULT_PORT = 8326
 DEFAULT_HOST = "127.0.0.1"
@@ -38,82 +32,6 @@ _KEY_PATTERN = re.compile(r"[A-Za-z0-9_-]{43}")
 
 class PluginGatewayError(RuntimeError):
     """插件网关不可用。"""
-
-
-@dataclass(frozen=True)
-class PluginRejection:
-    code: str
-    message: str
-    status: int | None
-    protection_reason: str
-    detail: str = ""
-
-    def payload(self) -> dict:
-        message = self.message + (f"（上游：{self.detail}）" if self.detail else "")
-        kind = {"upstream_transient": "server_error", "upstream_quota_exhausted": "insufficient_quota"}
-        error = {"code": self.code, "message": message, "type": kind.get(self.code, "permission_error")}
-        if self.status is not None:
-            error["status"] = self.status
-        if self.detail:
-            error["upstream_detail"] = self.detail
-        return {"error": error}
-
-    async def observe(self, guard) -> None:
-        logging.getLogger("gateway.plugin").warning(
-            "Plugin rejection: code=%s upstream_status=%s detail=%s",
-            self.code, 403 if self.code == "upstream_transient" else self.status, self.detail or "-")
-        await guard.observe_failure(self.protection_reason)
-
-
-def plugin_rejection(provider: str, raw: bytes, http_status: int = 200) -> PluginRejection | None:
-    """Recognize vendor failures without quoting provider text or inspecting model output."""
-    if provider not in ("buddy", "codearts"):
-        return None
-    try:
-        value = json.loads(raw)
-    except (ValueError, UnicodeError, RecursionError):
-        value = None
-    error = value.get("error") if isinstance(value, dict) else None
-    if not isinstance(error, dict):
-        error = value if isinstance(value, dict) and "choices" not in value else {}
-    message = error.get("message", error.get("msg"))
-    message = message if isinstance(message, str) else ""
-    reported_status = error.get("status")
-    status = http_status if 400 <= http_status <= 599 else None
-    if status is None and type(reported_status) is int and 400 <= reported_status <= 599:
-        status = reported_status
-    if provider == "buddy" and (error.get("code") in (11128, "11128") or UNAPPROVED.search(message)):
-        return PluginRejection("upstream_channel_rejected", "Buddy 上游拒绝此调用渠道。", status, "channel_11128")
-    if provider == "codearts" and (status == 403 or (status is None and
-            re.fullmatch(r"codearts: model request failed with HTTP 403(?: \(.*\))?\s*", message))):
-        detail = _upstream_detail(message)
-        if _looks_transient(message):
-            return PluginRejection("upstream_transient", "CodeArts 上游暂时拥塞，请稍后重试。",
-                                   503, "http_5xx_transient", detail)
-        if _QUOTA_HINT.search(message):
-            return PluginRejection("upstream_quota_exhausted", "CodeArts 上游报告额度不足。",
-                                   403, "codearts_http_403", detail)
-        return PluginRejection("upstream_forbidden", "CodeArts 上游拒绝访问。",
-                               403, "codearts_http_403", detail)
-    return None
-
-
-_CODEARTS_ERROR_CODE = re.compile(r"(?:^|[;(]\s*)(?:error_code|errorCode|code)=(TM\.00000001|APIGW\.0301|ModelArts\.4401)(?=\s*[;)]|$)")
-_PERMISSION_HINT = re.compile(r"APIGW\.0301|\b(?:forbidden|unauthori[sz]ed|permission|IAM)\b|not authorized|access denied|token expired|无权|未授权|权限不足|鉴权失败|认证失败", re.I)
-_QUOTA_HINT = re.compile(r"ModelArts\.4401|\bquota\b|额度不足|额度已用完|配额耗尽", re.I)
-_TRANSIENT_HINT = re.compile(r"reason=busy\b|网络繁忙|服务暂时不可用|暂时拥塞|temporarily unavailable|server (?:is )?busy|service unavailable|try again later|overloaded", re.I)
-
-
-def _upstream_detail(message: str) -> str:
-    """Expose only recognized vendor error codes. Free-form values stay upstream."""
-    match = _CODEARTS_ERROR_CODE.search(message[:4096])
-    return match[1] if match else ""
-
-
-def _looks_transient(message: str) -> bool:
-    evidence = message[:4096]
-    return (not _PERMISSION_HINT.search(evidence) and not _QUOTA_HINT.search(evidence)
-            and bool(_TRANSIENT_HINT.search(evidence)))
 
 
 def dsh_home() -> Path:
@@ -142,7 +60,30 @@ class PluginGateway:
         self._key = key or os.environ.get("DSH_OPENAI_GATEWAY_API_KEY") or None
         self.timeout = timeout
         self._bridge = bridge
+        self.routing = {}
+        self._bridge_active = False
         self._models: list[str] | None = None
+        self._client: httpx.AsyncClient | None = None
+
+    def _is_loopback(self) -> bool:
+        return self.host in {"127.0.0.1", "localhost", "::1"}
+
+    def _get_client(self) -> httpx.AsyncClient:
+        """复用持久回环连接池，避免 Windows 上每次新建 AsyncClient 加载系统证书库（~280ms）。"""
+        if self._client is None or self._client.is_closed:
+            self._client = httpx.AsyncClient(
+                timeout=httpx.Timeout(self.timeout + 240, connect=5),
+                trust_env=False,
+                verify=not self._is_loopback(),
+                limits=httpx.Limits(max_connections=32, max_keepalive_connections=16),
+            )
+        return self._client
+
+    async def aclose(self) -> None:
+        client, self._client = self._client, None
+        if client is not None and not client.is_closed:
+            with anyio.CancelScope(shield=True):
+                await client.aclose()
 
     async def _ensure_bridge_gateway(self) -> bool:
         """DSH 桌面端的 8326 没起时，请桥在**备用端口**（18326）拉起同源网关。
@@ -167,6 +108,7 @@ class PluginGateway:
             return False
         self.host = str(address.get("host") or self.host)
         self.port = int(address["port"])
+        self._bridge_active = True
         api_key = info.get("apiKey")
         if isinstance(api_key, str) and api_key.strip():
             self._key = api_key.strip()
@@ -216,20 +158,21 @@ class PluginGateway:
             headers = self.headers()
         except PluginGatewayError:
             raise
+        client = self._get_client()
+        probe_timeout = httpx.Timeout(self.timeout, connect=4)
         try:
-            async with httpx.AsyncClient(timeout=httpx.Timeout(self.timeout, connect=4),
-                                         trust_env=False) as client:
-                response = await client.get(self.base_url + "/v1/models", headers=headers)
+            response = await client.get(
+                self.base_url + "/v1/models", headers=headers, timeout=probe_timeout,
+            )
         except httpx.HTTPError as exc:
             # 8326 没起时先请桥拉起备用网关，再试一次 —— 否则程序冷启动后
             # 第一次读模型清单必然失败，用户得先手动触发一次对话。
             if await self._ensure_bridge_gateway():
                 try:
-                    async with httpx.AsyncClient(
-                            timeout=httpx.Timeout(self.timeout, connect=4),
-                            trust_env=False) as retry_client:
-                        response = await retry_client.get(
-                            self.base_url + "/v1/models", headers=self.headers())
+                    response = await self._get_client().get(
+                        self.base_url + "/v1/models", headers=self.headers(),
+                        timeout=probe_timeout,
+                    )
                 except httpx.HTTPError as retry_exc:
                     raise PluginGatewayError(
                         f"连不上插件网关 {self.base_url}（{type(retry_exc).__name__}）。"
@@ -269,48 +212,40 @@ class PluginGateway:
         返回**未读取的 httpx 响应**：调用方自己决定是流式转发还是整体读取，
         这样流式语义（尤其是 SSE 的逐帧转发）不被这里吞掉。
         """
-        headers = {**self.headers(), "Content-Type": "application/json",
-                   "Accept": "text/event-stream" if stream else "application/json"}
-        client = httpx.AsyncClient(timeout=httpx.Timeout(self.timeout + 240, connect=5),
-                                   trust_env=False)
-        try:
+        policy = self.routing.get(self.provider_of(body.get("model", "")))
+        if policy and not self._bridge_active and not await self._ensure_bridge_gateway():
+            raise PluginGatewayError("无法启动支持账号优先设置的本机插件网关，请检查号池连接。")
+        client = self._get_client()
+        for attempt in range(2):
+            headers = {**self.headers(), "Content-Type": "application/json",
+                       "Accept": "text/event-stream" if stream else "application/json"}
+            if policy:
+                # Only the managed local gateway consumes this header.
+                headers["X-TMF-Routing"] = json.dumps(policy, ensure_ascii=True)
             request = client.build_request("POST", self.base_url + "/v1/chat/completions",
                                            headers=headers, json=body)
-            response = await client.send(request, stream=True)
-        except httpx.HTTPError as exc:
-            # DSH 桌面端的 8326 没起时，由桥接子进程在备用端口拉起同源网关再试一次。
-            if await self._ensure_bridge_gateway():
-                headers = {**self.headers(), "Content-Type": "application/json",
-                           "Accept": "text/event-stream" if stream else "application/json"}
-                try:
-                    request = client.build_request("POST", self.base_url + "/v1/chat/completions",
-                                                   headers=headers, json=body)
-                    response = await client.send(request, stream=True)
-                except httpx.HTTPError as retry_exc:
-                    # 关闭连接必须屏蔽取消：请求已被取消时裸 await aclose() 会在
-                    # 第一个 checkpoint 抛出 Cancelled，client 与 socket 就漏了。
-                    with anyio.CancelScope(shield=True):
-                        await client.aclose()
-                    raise PluginGatewayError(
-                        f"转发到插件网关失败（{type(retry_exc).__name__}）。"
-                        + self._connect_help()) from None
-            else:
-                with anyio.CancelScope(shield=True):
-                    await client.aclose()
+            try:
+                response = await client.send(request, stream=True)
+                break
+            except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+                # 只在尚未建立连接时切换一次，避免重复发送已提交的对话。
+                if attempt == 0 and await self._ensure_bridge_gateway():
+                    continue
                 raise PluginGatewayError(
                     f"转发到插件网关失败（{type(exc).__name__}）。"
                     + self._connect_help()) from None
-        except BaseException:
-            with anyio.CancelScope(shield=True):
-                await client.aclose()
-            raise
-        return _OwnedResponse(response, client)
+            except httpx.HTTPError as exc:
+                raise PluginGatewayError(
+                    f"插件网关 {request.url.host}:{request.url.port} 通信中断"
+                    f"（{type(exc).__name__}，请求体 {len(request.content)} 字节）。"
+                    "请重试，若长会话反复失败，请压缩上下文或减少图片附件。") from None
+        return _OwnedResponse(response)
 
 
 class _OwnedResponse:
-    """带关闭回调的响应包装：读取方结束时一并释放底层 client。"""
+    """响应包装：仅关闭本次流式响应，复用底层持久连接池。"""
 
-    def __init__(self, response: httpx.Response, client: httpx.AsyncClient):
+    def __init__(self, response: httpx.Response, client: httpx.AsyncClient | None = None):
         self._response = response
         self._client = client
 
@@ -319,7 +254,4 @@ class _OwnedResponse:
 
     async def aclose(self) -> None:
         with anyio.CancelScope(shield=True):
-            try:
-                await self._response.aclose()
-            finally:
-                await self._client.aclose()
+            await self._response.aclose()

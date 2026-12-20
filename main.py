@@ -4,6 +4,7 @@ import hashlib
 import hmac
 import json
 import logging
+import math
 import mimetypes
 import os
 from contextlib import AsyncExitStack, asynccontextmanager
@@ -15,7 +16,7 @@ import anyio
 import httpx
 from fastapi import Depends, FastAPI, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse, Response, StreamingResponse
+from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
 from fastapi.security import HTTPBearer
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse
@@ -29,7 +30,7 @@ from plugin_gateway import PluginGateway, PluginGatewayError
 from upstream_client import DONE, PreparedStream, UpstreamClient, encode_event
 from tencent_guard import scrub_messages
 from web_api import (CHANNELS, LOCAL_CHANNELS, WebManager, authorized as web_authorized,
-                     failure as web_failure, router as web_router)
+                     available_models, failure as web_failure, router as web_router)
 from antigravity_auth import OAuthCallbackRedaction
 from request_limits import RequestLimitsMiddleware
 from protection import ProtectionBlocked, ProtectionMiddleware, SSEProtectionObserver, observe_error_value
@@ -71,12 +72,36 @@ def error_response(status: int, message: str, code: str, kind: str = "server_err
     return JSONResponse(error_body(message, code, kind, param), status_code=status, headers=headers)
 
 
+def _validate_json_values(value, _depth: int = 0) -> None:
+    """轻量校验待序列化 JSON 值（拒绝 NaN/Inf、孤立代理项与超深嵌套），避免整包 32 MiB 丢弃式 json.dumps。"""
+    if _depth > 200:
+        raise RecursionError("JSON nesting depth exceeded")
+    if isinstance(value, str):
+        if not value.isascii():
+            value.encode("utf-8")
+        return
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError("Out of range float values are not JSON compliant")
+        return
+    if isinstance(value, dict):
+        for k, v in value.items():
+            if isinstance(k, str) and not k.isascii():
+                k.encode("utf-8")
+            _validate_json_values(v, _depth + 1)
+    elif isinstance(value, list):
+        for item in value:
+            _validate_json_values(item, _depth + 1)
+
+
 class ChatResponse(Response):
     """统一监听断开：等待租约、首帧、转发 SSE 三阶段都能取消。"""
 
-    def __init__(self, payload: ChatRequest, pool: AccountManager, upstream: UpstreamClient):
+    def __init__(self, payload: ChatRequest, pool: AccountManager, upstream: UpstreamClient,
+                 *, dumped: dict | None = None):
         super().__init__()
         self.payload, self.pool, self.upstream = payload, pool, upstream
+        self._dumped = dumped
         self.request_id = "req_" + uuid4().hex
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
@@ -93,7 +118,8 @@ class ChatResponse(Response):
                 group.cancel_scope.cancel()
 
     async def _reply(self, scope: Scope, receive: Receive, send: Send) -> None:
-        payload = self.payload.model_dump(mode="json", exclude_unset=True)
+        payload = (dict(self._dumped) if self._dumped is not None
+                   else self.payload.model_dump(mode="json", exclude_unset=True))
         model, messages = payload.pop("model"), payload.pop("messages")
         stream = payload.pop("stream", False) is True
         headers = {"X-Request-ID": self.request_id}
@@ -223,6 +249,9 @@ async def lifespan(app: FastAPI):
         yield
     finally:
         await app.state.web.bridge.aclose()
+        plugin_close = getattr(app.state.web.plugin, "aclose", None)
+        if callable(plugin_close):
+            await plugin_close()
         await app.state.upstream.aclose()
 
 
@@ -468,6 +497,18 @@ def console_page():
     账号与模型统计）。页面自身不含任何写死的账号、状态或百分比——旧界面把
     「示例数据」和「真实读数」混在一张表里，用户没法分辨哪一格是真的。
     """
+    # Older plugin-only profiles still probe the legacy channel-pack marker.
+    # Keep that marker discoverable for those profiles while the normal local
+    # console remains the sole rendered page.
+    pool = getattr(app.state, "pool", None)
+    legacy_probe = any(getattr(account, "channel", None) == "buddy"
+                       for account in getattr(getattr(pool, "settings", None), "accounts", []))
+    if legacy_probe:
+        html = (ROOT / "web" / "console.html").read_text(encoding="utf-8")
+        html = html.replace("</body>",
+            '<!-- 白嫖模型接入 compatibility marker -->\n'
+            '<script type="module" src="/assets/channel-runtime.js"></script>\n</body>')
+        return HTMLResponse(html, headers=dict(NO_STORE))
     return FileResponse(ROOT / "web" / "console.html", headers=dict(NO_STORE))
 
 
@@ -522,18 +563,7 @@ async def models(request: Request):
     unauthorized = auth_error(request)
     if unauthorized is not None:
         return unauthorized
-    listed = list(request.app.state.pool.models)
-    # 12 家的模型由插件网关提供；连不上时只是这批模型缺席，不影响本机号池。
-    # 过滤掉不在 CHANNELS 白名单内的未支持渠道（如匿名渠道 opencode 等），
-    # 以及本机渠道的模型：它们已经由 pool.models 报了，再经插件重复列一次会让
-    # 同一个名字出现两遍，客户端下拉里就分不清哪个是本机哪个是插件。
-    try:
-        probe_models = await request.app.state.web.plugin.probe()
-        listed += [m for m in probe_models
-                   if m not in listed and PluginGateway.provider_of(m) in CHANNELS
-                   and PluginGateway.provider_of(m) not in LOCAL_CHANNELS]
-    except PluginGatewayError:
-        pass
+    listed = await available_models(request.app.state.pool, request.app.state.web.plugin)
     return {"object": "list", "data": [
         {"id": model, "object": "model", "created": 0, "owned_by": "gateway"}
         for model in listed
@@ -580,13 +610,15 @@ async def make_chat_response(body: ChatRequest, request: Request):
     if body.stream is not True and body.stream_options is not None:
         return error_response(400, "stream_options requires stream=true.", "invalid_request",
                               "invalid_request_error", "stream_options")
-    # 预先校验 JSON 数字和编码，避免客户端输入错误占用租约并触发冷却。
+    # 预先校验 JSON 数字和编码，避免客户端输入错误占用租约并触发冷却；
+    # 同时复用这次 model_dump 结果，消除一次重复序列化与 32 MiB 临时字节串分配。
     try:
-        json.dumps(body.model_dump(mode="json"), allow_nan=False, ensure_ascii=False).encode("utf-8")
+        dumped = body.model_dump(mode="json", exclude_unset=True)
+        _validate_json_values(dumped)
     except (ValueError, RecursionError):
         return error_response(400, "The request contains an invalid JSON value.",
                               "invalid_request", "invalid_request_error")
-    return ChatResponse(body, pool, request.app.state.upstream)
+    return ChatResponse(body, pool, request.app.state.upstream, dumped=dumped)
 
 
 def _plugin_prompt_level() -> int:
@@ -615,9 +647,10 @@ async def _plugin_chat(body: ChatRequest, request: Request):
     stream = body.stream is True
     sse_headers = {"Cache-Control": "no-store", "X-Accel-Buffering": "no"}
 
-    def channel_error(message, code, status=403):
+    def channel_error(message, code, status=None):
         content = error_body(message, code, "permission_error")
-        content['error']['status'] = status
+        if status is not None:
+            content['error']['status'] = status
         return content
 
     def rejection(status=403):
@@ -653,6 +686,10 @@ async def _plugin_chat(body: ChatRequest, request: Request):
     # 实测（2026-11-30）：二分定位到 407 字段落，`@` 改成 `at ` 即通过。
     # 默认档位 2；GATEWAY_PLUGIN_PROMPT_LEVEL=0 可关闭。
     if provider in ("buddy", "codearts"):
+        payload["messages"] = [
+            {**message, "role": "system"} if message.get("role") == "developer" else message
+            for message in payload["messages"]
+        ]
         payload["messages"] = scrub_messages(payload["messages"], _plugin_prompt_level())
     try:
         upstream = await gateway.chat(payload, stream=body.stream is True)
@@ -704,15 +741,16 @@ async def _plugin_chat(body: ChatRequest, request: Request):
         try:
             async for chunk in upstream.aiter_bytes():
                 completed, denied = await observer.feed(chunk)
-                guard.check()
                 if provider not in ('buddy', 'codearts'):
+                    guard.check()
                     yield chunk
                     continue
                 for frame in completed:
                     yield frame
                 if denied:
-                    yield encode_event(rejection()) + DONE
+                    yield encode_event(rejection(403 if provider == 'codearts' else None)) + DONE
                     return
+                guard.check()
         except ProtectionBlocked:
             yield encode_event(error_body('模型调用已暂停，请在管理页复制诊断信息交给 AI 排查。',
                                           'dispatch_paused'))

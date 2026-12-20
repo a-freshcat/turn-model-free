@@ -18,6 +18,11 @@ for marker in (old, credit):
     if source.count(marker) != 1:
         raise RuntimeError("Upstream channel metadata changed; review before rebuilding")
 source = source.replace(old, new).replace(credit, "antigravity: { unit: 'quota', quota: true },")
+source = source.replace("antigravity: { unit: 'quota', quota: true },",
+                        "antigravity: { unit: 'quota', quota: true }, chatgpt: { unit: 'quota', quota: true },")
+chatgpt_card = "{ id: 'chatgpt', name: 'ChatGPT', org: 'OpenAI', accent: '#10A37F', note: 'Codex OAuth · 独立设备指纹', login: 'browser' }"
+if "id: 'chatgpt'" not in source:
+    source = source.replace(new, new + ", " + chatgpt_card)
 # Remove unused channels (Loomy and ZCode) from CHANNEL_PROVIDERS.
 for unused_card in (
     "      { id: 'loomy', name: 'Loomy', org: '讯飞', accent: '#2F6BFF', note: '微信扫码，或短信验证码备用', login: 'browser+sms' },\n",
@@ -26,6 +31,20 @@ for unused_card in (
     if source.count(unused_card) != 1:
         raise RuntimeError(f"Upstream channel entry missing or duplicated: {unused_card.strip()}")
     source = source.replace(unused_card, "")
+# Give ChatGPT the same icon treatment as the other channel cards. The demo
+# runs from file://, so its icon is embedded as a data URI rather than relying
+# on the gateway's /assets mount.
+chatgpt_svg = ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48">'
+               '<rect width="48" height="48" rx="12" fill="#10a37f"/>'
+               '<g fill="none" stroke="#fff" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round">'
+               '<path d="M24 10.5c-4.1 0-7.4 3.3-7.4 7.4v12.2c0 4.1 3.3 7.4 7.4 7.4s7.4-3.3 7.4-7.4V17.9c0-4.1-3.3-7.4-7.4-7.4Z"/>'
+               '<path d="M12.3 17.3c-2.1 3.5-.9 8 2.6 10.1l10.6 6.1c3.5 2.1 8 .9 10.1-2.6s.9-8-2.6-10.1l-10.6-6.1c-3.5-2.1-8-.9-10.1 2.6Z"/>'
+               '<path d="M12.3 30.7c2.1 3.5 6.6 4.7 10.1 2.6L33 27.2c3.5-2.1 4.7-6.6 2.6-10.1s-6.6-4.7-10.1-2.6l-10.6 6.1c-3.5 2.1-4.7 6.6-2.6 10.1Z"/></g></svg>')
+chatgpt_data_uri = 'data:image/svg+xml,' + chatgpt_svg.replace('#', '%23').replace('"', '%22').replace('<', '%3C').replace('>', '%3E').replace(' ', '%20')
+icon_marker = "      'codearts': 'data:image/"
+if source.count(icon_marker) != 1:
+    raise RuntimeError("Channel icon seam changed; review before rebuilding")
+source = source.replace(icon_marker, "      'chatgpt': '" + chatgpt_data_uri + "',\n" + icon_marker)
 # Do not display the old Gemini logo as an Antigravity logo. The upstream
 # component's standard two-letter fallback uses the same original icon frame.
 source = source.replace("'gemini': 'data:image/", "'legacy-gemini': 'data:image/")

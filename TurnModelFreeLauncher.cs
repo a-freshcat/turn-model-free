@@ -138,9 +138,21 @@ internal static class TurnModelFreeLauncher
             return Fail("启动失败：进程没有起来。");
         }
 
+        const int MaxCapturedChars = 32768;
         var captured = new StringBuilder();
-        child.ErrorDataReceived += (sender, e) => { if (e.Data != null) lock (captured) captured.AppendLine(e.Data); };
-        child.OutputDataReceived += (sender, e) => { if (e.Data != null) lock (captured) captured.AppendLine(e.Data); };
+        Action<string> appendCaptured = line =>
+        {
+            lock (captured)
+            {
+                captured.AppendLine(line);
+                if (captured.Length > MaxCapturedChars)
+                {
+                    captured.Remove(0, captured.Length - MaxCapturedChars);
+                }
+            }
+        };
+        child.ErrorDataReceived += (sender, e) => { if (e.Data != null) appendCaptured(e.Data); };
+        child.OutputDataReceived += (sender, e) => { if (e.Data != null) appendCaptured(e.Data); };
         child.BeginErrorReadLine();
         child.BeginOutputReadLine();
 

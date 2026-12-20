@@ -148,6 +148,7 @@ class AccountManager:
         self.condition = anyio.Condition()
         self.cursor = 0
         self.cursors = {}
+        self.routing = {}
         now = time.monotonic()
         self.states = [
             _State(a, a.status, a.fail_count,
@@ -200,10 +201,17 @@ class AccountManager:
                 else:
                     group = (first.channel, first.driver, model) if first else ('unknown', model)
                 start = self.cursors.get(group, self.cursor)
+                policy = self.routing.get(first.channel, {}) if first else {}
+                if policy.get("mode") == "balanced":
+                    group = ("balanced", first.channel)
+                    start = self.cursors.get(group, 0)
                 available = {
                     s.account.id for s in eligible if s.status == "active"
                     and s.in_flight < s.account.max_concurrency
                 }
+                preferred = policy.get("accountId")
+                if preferred in available:
+                    start = next(i for i, state in enumerate(self.states) if state.account.id == preferred)
                 for offset in range(len(self.states)):
                     index = (start + offset) % len(self.states)
                     state = self.states[index]
@@ -279,6 +287,23 @@ class AccountManager:
                         result = await attempt(lease, current)
                 except (UpstreamFailure, TimeoutError) as exc:
                     last_failure = exc if isinstance(exc, UpstreamFailure) else UpstreamFailure(timeout_reason)
+                    # A connection can fail before the upstream has processed
+                    # anything. Give that same lease one immediate transport
+                    # retry before putting it into cooldown. This keeps a
+                    # single-account pool usable during a transient socket
+                    # reset while preserving cooldown accounting when both
+                    # attempts fail.
+                    if (isinstance(last_failure, UpstreamFailure)
+                            and last_failure.reason in {"antigravity_transport", "gemini_transport"}):
+                        try:
+                            with anyio.fail_after(timeout_seconds if timeout_seconds is not None
+                                                  else self.settings.first_output_timeout_seconds):
+                                result = await attempt(lease, current)
+                        except (UpstreamFailure, TimeoutError):
+                            pass
+                        else:
+                            lifetime.push_async_callback(current.pop_all().aclose)
+                            return result
                     await lease.fail(last_failure)
                     guard = getattr(self, 'protection', None)
                     if guard is not None:

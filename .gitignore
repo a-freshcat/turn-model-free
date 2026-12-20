@@ -9,6 +9,8 @@ accounts.json
 .accounts-*.tmp
 .gateway-auth/
 .release/
+.gateway-update-*/
+.gateway-update-result.json
 vendor/channel-pack/
 # 持久化的网关 API key（由 launch_web.py 生成，仅本机回环服务使用）
 .gateway-api-key
@@ -17,11 +19,14 @@ vendor/channel-pack/
 *.bak-*
 .gateway-body-structure.json
 .gateway-protection.json
+.gateway-routing.json
 .tmf-*-task.json
 400-raw.txt
 TurnModelFree.exe
 docs/qa/
 task-reports/
+native/**/target/
+codex_tls.pyd
 
 .gateway-images/
 

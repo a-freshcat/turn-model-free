@@ -27,6 +27,20 @@ export async function resolve(specifier, context, next) {
   if (!PEERS.has(specifier)) return next(specifier, context)
   let url = resolved.get(specifier)
   if (url === undefined) {
+    // The installed DSH profile on this machine has Cordis and dsh-llm but
+    // lacks the tiny dsh-credentials package.  The channel-pack only needs
+    // its stable credentialRef helper.  Route that helper to our local shim
+    // while the real credential values remain in the persistent YAML store
+    // mounted by pack_bridge.mjs.
+    if (specifier === '@deepseek-ai/dsh-credentials') {
+      try {
+        url = pathToFileURL(require.resolve(specifier)).href
+      } catch {
+        url = new URL('./shims/dsh-credentials.mjs', import.meta.url).href
+      }
+      resolved.set(specifier, url)
+      return { url, shortCircuit: true }
+    }
     try {
       url = pathToFileURL(require.resolve(specifier)).href
     } catch (error) {

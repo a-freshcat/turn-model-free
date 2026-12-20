@@ -114,8 +114,9 @@ def _reset_epoch(raw) -> float | None:
     future = [stamp for stamp in options if stamp >= now - 60]
     if future:
         return min(future)
-    # 两种解释都已在过去：说明这是「已过期的重置点」，取较晚的那个更接近事实。
-    return max(options)
+    # 两种解释都已在过去。保留上游中文日/月书写的首选顺序，避免系统
+    # 日期跨过两个候选日后突然把同一文本翻成另一种月份。
+    return options[0]
 
 
 class OAuthFailure(Exception):

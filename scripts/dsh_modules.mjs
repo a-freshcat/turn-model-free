@@ -13,7 +13,13 @@ import fs from 'node:fs'
 const PROBE = path.join('@deepseek-ai', 'cordis')
 
 function has(dir) {
-  try { return fs.existsSync(path.join(dir, PROBE)) } catch { return false }
+  try {
+    return [
+      '@deepseek-ai/cordis',
+      '@deepseek-ai/dsh-credentials-local',
+      '@deepseek-ai/dsh-attachment-local',
+    ].every(packageName => fs.existsSync(path.join(dir, packageName, 'package.json')))
+  } catch { return false }
 }
 
 function registryLocations() {
@@ -44,7 +50,7 @@ const RELATIVE_LAYOUTS = [
   ['node_modules'],                              // 未打包的安装
 ]
 
-function installationLocations() {
+function staticInstallationLocations() {
   const roots = [
     process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, 'Programs'),
     process.env.ProgramFiles,
@@ -52,16 +58,44 @@ function installationLocations() {
     '/usr/lib', '/usr/local/lib', '/Applications',
   ].filter(Boolean)
   const names = ['dsh', 'DSH', 'DeepSeek Harness', 'deepseek-harness']
-  return [...roots.flatMap(root => names.map(name => path.join(root, name))),
-    ...registryLocations()]
+  return roots.flatMap(root => names.map(name => path.join(root, name)))
+}
+
+// Portable Electron installs are common for DSH and may not register an
+// uninstall entry.  Inspect only drive roots and their immediate children for
+// the well-known executable.  This stays bounded while avoiding a user-specific
+// drive letter in the source tree.
+function portableInstallationLocations() {
+  if (process.platform !== 'win32') return []
+  const found = []
+  for (let code = 65; code <= 90; code += 1) {
+    const drive = `${String.fromCharCode(code)}:${path.sep}`
+    try {
+      if (!fs.existsSync(drive)) continue
+      if (fs.existsSync(path.join(drive, 'DeepSeek Harness.exe'))) found.push(drive)
+      for (const entry of fs.readdirSync(drive, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue
+        const location = path.join(drive, entry.name)
+        if (/deepseek|dsh/i.test(entry.name)
+          || fs.existsSync(path.join(location, 'DeepSeek Harness.exe'))) {
+          found.push(location)
+        }
+      }
+    } catch { /* inaccessible drive or directory */ }
+  }
+  return found
 }
 
 export function findDshElectron() {
   if (process.platform !== 'win32' || process.env.DSH_NODE_MODULES) return ''
-  for (const location of installationLocations()) {
-    const executable = path.join(location, 'DeepSeek Harness.exe')
-    if (fs.existsSync(executable) && fs.existsSync(path.join(location, 'resources', 'app.asar'))) {
-      return executable
+  // 先查静态安装目录，命中后直接短路，避免冷启动拉起昂贵的 reg.exe 全量扫描。
+  for (const group of [staticInstallationLocations,
+    portableInstallationLocations, registryLocations]) {
+    for (const location of group()) {
+      const executable = path.join(location, 'DeepSeek Harness.exe')
+      if (fs.existsSync(executable) && fs.existsSync(path.join(location, 'resources', 'app.asar'))) {
+        return executable
+      }
     }
   }
   return ''
@@ -73,26 +107,45 @@ export function findDshModules() {
   if (process.env.DSH_NODE_MODULES) return process.env.DSH_NODE_MODULES
   if (detectedModules !== undefined) return detectedModules
 
-  const candidates = []
+  const checkCandidates = (dirs) => dirs.find(has) || ''
+
+  // 1. Electron 宿主自身内置路径（零子进程开销）
   if (process.versions.electron) {
     const resources = path.join(path.dirname(process.execPath), 'resources')
-    candidates.push(path.join(resources, 'app.asar', 'dsh', 'node_modules'))
-    candidates.push(path.join(resources, 'app.asar', 'node_modules'))
-  }
-  for (const location of installationLocations()) {
-    for (const rel of RELATIVE_LAYOUTS) candidates.push(path.join(location, ...rel))
+    const hit = checkCandidates([
+      path.join(resources, 'app.asar', 'dsh', 'node_modules'),
+      path.join(resources, 'app.asar', 'node_modules'),
+    ])
+    if (hit) {
+      detectedModules = hit
+      return detectedModules
+    }
   }
 
-  // 2. 从插件目录往上逐级找
+  // 2. 常见静态安装路径 + 从插件目录向上逐级查找（零子进程开销）
+  const fastCandidates = []
+  for (const location of [...staticInstallationLocations(), ...portableInstallationLocations()]) {
+    for (const rel of RELATIVE_LAYOUTS) fastCandidates.push(path.join(location, ...rel))
+  }
   let cursor = process.env.DSH_PACK_HOME
     || path.join(homedir(), '.dsh', 'profiles', 'desktop', 'node_modules', 'dsh-our-free-model')
   for (let i = 0; i < 6; i += 1) {
     cursor = path.dirname(cursor)
-    candidates.push(path.join(cursor, 'node_modules'))
-    candidates.push(cursor)
+    fastCandidates.push(path.join(cursor, 'node_modules'))
+    fastCandidates.push(cursor)
+  }
+  const fastHit = checkCandidates(fastCandidates)
+  if (fastHit) {
+    detectedModules = fastHit
+    return detectedModules
   }
 
-  detectedModules = candidates.find(has) || ''
+  // 3. 仅当静态与相对路径都未命中时，才回退到 Windows 注册表查询。
+  const registryCandidates = []
+  for (const location of registryLocations()) {
+    for (const rel of RELATIVE_LAYOUTS) registryCandidates.push(path.join(location, ...rel))
+  }
+  detectedModules = checkCandidates(registryCandidates)
   return detectedModules
 }
 

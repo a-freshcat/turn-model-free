@@ -54,11 +54,13 @@ html, body {
 }
 
 /* ============ 桌面窗口外壳 ============ */
-.win { height: 100%; display: grid; grid-template-rows: 38px auto 1fr; overflow: hidden; }
+.win { height: 100%; display: grid; grid-template-rows: auto auto 1fr; overflow: hidden; }
 
 .titlebar {
   display: flex; align-items: center; gap: 10px;
-  padding: 0 6px 0 14px;
+  min-height: 38px;
+  padding: 5px 14px;
+  flex-wrap: wrap;
   background: var(--paper-deep);
   border-bottom: 1px solid var(--line);
   user-select: none;
@@ -85,14 +87,12 @@ html, body {
 .dot.paused { background: var(--amber); box-shadow: 0 0 0 2.5px var(--amber-wash); }
 .dot.err    { background: var(--cinnabar); box-shadow: 0 0 0 2.5px var(--cinnabar-wash); }
 
-.win-controls { display: flex; margin-left: 6px; }
-.win-btn {
-  width: 36px; height: 30px; border: 0; background: none;
-  color: var(--ink-2); display: grid; place-items: center;
-  font-size: 12px; cursor: pointer; border-radius: 5px;
-}
-.win-btn:hover { background: rgba(42,39,35,.06); }
-.win-btn.close:hover { background: var(--cinnabar); color: #fff; }
+.native-window .titlebar .brand { display: none; }
+.native-window .titlebar-spacer { order: 1; }
+.native-window .update-actions { order: 2; }
+.update-actions { display: flex; align-items: center; gap: 8px; font-size: 11.5px; }
+#update-status { color: var(--ink-2); }
+#update-apply[hidden] { display: none; }
 
 /* ============ KPI ============ */
 .kpi-strip {
@@ -156,6 +156,23 @@ html, body {
 .main-title { font-size: 15px; font-weight: 600; letter-spacing: -.1px; }
 .main-title-note { font-size: 11.5px; color: var(--ink-3); padding-left: 2px; }
 .main-head-spacer { flex: 1; }
+#routing-dialog {
+  width: min(390px, 92vw); margin: auto; padding: 24px;
+  color: var(--ink); background: var(--surface); border: 1px solid var(--line);
+  border-radius: var(--r-md); box-shadow: 0 16px 64px #261c2426;
+}
+#routing-dialog::backdrop { background: #221c244d; }
+#routing-form { display: grid; gap: 15px; }
+#routing-form h2 { margin: 0; font-size: 17px; }
+#routing-form label { min-width: 0; color: var(--ink-2); font-size: 13px; }
+#routing-form select {
+  display: block; width: 100%; padding: 9px; margin-top: 6px; font: inherit;
+  background: var(--surface-alt); color: var(--ink); border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+}
+#routing-help { margin: 0; font-size: 12px; line-height: 1.6; color: var(--ink-2); }
+.routing-actions { display: flex; justify-content: flex-end; gap: 8px; }
+.tag.routing { color: var(--accent-deep); border-color: var(--accent-edge); }
 
 .btn {
   display: inline-flex; align-items: center; gap: 6px;

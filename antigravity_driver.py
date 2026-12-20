@@ -5,11 +5,8 @@ The public OpenAI response schema is produced here; OAuth lives separately.
 
 import hashlib
 import json
-import logging
 import re
-import threading
 import time
-from collections import deque
 from pathlib import Path
 from uuid import uuid4
 
@@ -20,289 +17,43 @@ from antigravity_auth import API_BASE, OAuthFailure
 from gemini_schema import clean_tool_schema
 
 
-def _capture_resource_limit(http_status, error, retry_after, headers, reason, reason_filtered):
-    """去磁盘留一份结构化的 429 证据，用于事后判定真实原因。
-
-    为什么需要落盘而不是只写日志：日志行是给读者看的摘要，一旦某个字段在旧
-    版本里没被识别（本次事故就是这样），证据就永久丢失。这里把**协议层面的
-    原样结构**写进单独文件，日后即使代码再变也能重新解读。
-
-    脱敏边界（硬性）：
-      - 只写固定枚举、数值、布尔、以及结构化字段名清单
-      - 不写 access_token / refresh_token / Authorization
-      - 不写请求正文、prompt、工具参数
-      - error.message 只按白名单正则抽取，原句不落盘
-      - 任何不认识的自由文本一律丢弃，只记录「存在哪些键」
-    """
-    try:
-        record = _resource_limit_record(http_status, error, retry_after, headers,
-                                       reason, reason_filtered)
-        path = Path(__file__).resolve().parent / ".gateway-rate-limit.jsonl"
-        if path.exists() and path.stat().st_size > 256 * 1024:
-            path.replace(path.with_suffix(".jsonl.1"))
-        with path.open("a", encoding="utf-8") as stream:
-            stream.write(json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n")
-    except Exception:  # noqa: BLE001
-        # 诊断落盘失败绝不能影响请求本身的错误处理路径。这里刻意捕获所有异常
-        # 而不是只列 OSError/ValueError：不变式是「诊断永不破坏请求」，任何
-        # 未预料的异常类型也必须被吞掉，否则一次磁盘问题会变成调用失败。
-        try:
-            logging.getLogger(__name__).debug("rate-limit capture skipped", exc_info=True)
-        except Exception:  # noqa: BLE001
-            pass
-
-
-# error.message 里只摘这些固定短语，原句不落盘。命中即记标签，不记上下文。
-_MESSAGE_LABELS = (
-    ("resource has been exhausted", "resource_exhausted"),
-    ("quota", "quota"),
-    ("rate limit", "rate_limit"),
-    ("exceeded", "exceeded"),
-    ("permission", "permission"),
-    ("not available in your location", "unsupported_location"),
-    ("unsupported location", "unsupported_location"),
-    ("not eligible", "not_eligible"),
-    ("model", "model"),
-    ("capacity", "capacity"),
-    ("temporarily", "temporarily"),
-    ("try again", "try_again"),
-)
-
-
-# ── 速率窗口观测 ─────────────────────────────────────────────────────────────
-#
-# 2026-11-12 的实测把 429 的成因逼到只剩「速率/时间窗」一种可能：端点、UA、
-# 请求体、流式与否、代理、客户端配置、并发（压到 10 路）全部排除，配额几乎没
-# 动，删掉受限账号后仍会发生。但**具体阈值仍然未知**——因为撞限时没有任何
-# 计数可用于回看「刚才到底发了多少次、多密」。
-#
-# 这段只做一件事：保留最近若干次真正发出的上游请求时间戳，在撞 429 时把窗口
-# 内的计数写进诊断记录。它不参与调度、不改变退避、不影响是否发送。
-_SEND_LOG: deque[float] = deque(maxlen=512)
-_SEND_LOCK = threading.Lock()
-# 观测窗口：上游的限流既有分钟级也有 5 小时级（quota bucket 的 window 字段），
-# 这里只记短窗，长窗靠 quota 接口读。
-_RATE_WINDOWS = (60, 300, 900)
-
-
-def note_upstream_send() -> None:
-    """每次真正发出上游请求前调用一次。仅记录时间戳，无 IO。"""
-    now = time.monotonic()
-    with _SEND_LOCK:
-        _SEND_LOG.append(now)
-
-
-# ── 会话身份观测 ─────────────────────────────────────────────────────────────
-#
-# 同一个账号、同一个模型、同一个端点，本机探针稳定 200，而 DSH 持续 429。
-# 差别只可能在请求内容派生出的某个标识上。`sessionId` 是其中一个：它由
-# 第一条 user 消息哈希而来，DSH 每轮重试都带同一份历史所以恒定，探针内容
-# 不同则不同。若上游按会话计流，这个差异足以解释全部现象。
-#
-# 这里只保留「最近若干次发送分别属于哪个会话」以及「同一会话连撞了几次」，
-# 会话内容本身不落盘。
-_LAST_SESSION: list[str] = ["", ""]
-
-
-def _note_session(session_id: str) -> None:
-    with _SEND_LOCK:
-        if _LAST_SESSION[0]:
-            _LAST_SESSION[1] = _LAST_SESSION[0]
-        _LAST_SESSION[0] = session_id
-
-
-def session_fingerprint(session_id: str | None = None) -> dict:
-    """返回会话身份指纹：只给哈希前缀与是否与上一发相同。"""
-    with _SEND_LOCK:
-        current = session_id or _LAST_SESSION[0]
-        previous = _LAST_SESSION[1]
-    prefix = hashlib.sha256(current.encode()).hexdigest()[:12] if current else ""
-    return {
-        "session_prefix": prefix,
-        # 同一会话反复发送是「按会话限流」的必要条件。
-        "same_as_previous": bool(prefix and previous
-                                 and hashlib.sha256(previous.encode()).hexdigest()[:12] == prefix),
-    }
-
-
-def rate_window_snapshot() -> dict:
-    """返回最近各窗口内的请求计数，用于把 429 与请求密度对上。"""
-    now = time.monotonic()
-    with _SEND_LOCK:
-        stamps = list(_SEND_LOG)
-        sizes = list(_WIRE_BYTES)
-    snapshot = {}
-    for window in _RATE_WINDOWS:
-        cutoff = now - window
-        snapshot[f"last_{window}s"] = sum(1 for t in stamps if t > cutoff)
-    if len(stamps) >= 2:
-        gaps = [b - a for a, b in zip(stamps, stamps[1:]) if b > a]
-        if gaps:
-            gaps.sort()
-            mid = len(gaps) // 2
-            median = gaps[mid] if len(gaps) % 2 else (gaps[mid - 1] + gaps[mid]) / 2
-            snapshot["median_gap_s"] = round(median, 2)
-        snapshot["since_last_s"] = round(now - stamps[-1], 2)
-    if sizes:
-        snapshot["last_wire_bytes"] = sizes[-1]
-        snapshot["max_wire_bytes"] = max(sizes)
-    return snapshot
-
-
-_WIRE_BYTES: deque[int] = deque(maxlen=64)
-
-
-def _note_wire_bytes(size: int) -> None:
-    with _SEND_LOCK:
-        _WIRE_BYTES.append(size)
-
-
-def _resource_limit_record(http_status, error, retry_after, headers, reason, reason_filtered):
-    rpc = "type.googleapis.com/google.rpc."
-    details = error.get("details")
-    details = [d for d in details if isinstance(d, dict)] if isinstance(details, list) else []
-
-    message = error.get("message")
-    labels = []
-    if isinstance(message, str) and len(message) <= 4096:
-        lowered = message.lower()
-        labels = [label for needle, label in _MESSAGE_LABELS if needle in lowered]
-
-    # 只留结构化字段名，不留值。这样下次能看出「上游到底给了哪些字段」，
-    # 而不会把可能含账号/项目信息的值写下来。
-    detail_keys = sorted({key for detail in details for key in detail})
-
-    delays, reasons, domains, rpc_types, request_ids = [], [], [], [], []
-    quota_ids = []
-    for detail in details:
-        kind = detail.get("@type")
-        if isinstance(kind, str) and kind.startswith(rpc):
-            rpc_types.append(kind[len(rpc):])
-        delay = detail.get("retryDelay")
-        if isinstance(delay, str) and re.fullmatch(r"[0-9]{1,12}(?:\.[0-9]{1,9})?s", delay):
-            delays.append(delay[:-1])
-        value = detail.get("reason")
-        if isinstance(value, str) and re.fullmatch(r"[A-Z0-9_]{1,64}", value):
-            reasons.append(value)
-        value = detail.get("domain")
-        if isinstance(value, str) and re.fullmatch(r"[a-z0-9.-]{1,128}", value):
-            domains.append(value)
-        value = detail.get("requestId")
-        if isinstance(value, str) and re.fullmatch(r"[!-~]{1,256}", value):
-            request_ids.append(hashlib.sha256(value.encode("ascii")).hexdigest()[:16])
-        for violation in detail.get("violations") or []:
-            if isinstance(violation, dict):
-                value = violation.get("quotaId")
-                if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_.:-]{1,96}", value):
-                    quota_ids.append(value)
-
-    if headers is not None:
-        for key in ("x-goog-request-id", "x-request-id", "x-cloud-trace-context"):
-            value = headers.get(key)
-            if isinstance(value, str) and value:
-                head = value.split("/", 1)[0]
-                if re.fullmatch(r"[!-~]{1,256}", head):
-                    request_ids.append(hashlib.sha256(head.encode("ascii")).hexdigest()[:16])
-
-    return {
-        "at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
-        "http_status": http_status,
-        "rate_window": rate_window_snapshot(),
-        "session": session_fingerprint(),
-        "error_keys": sorted(error) if isinstance(error, dict) else [],
-        "error_code": error.get("code") if error.get("code") in (429, "429") else None,
-        "error_status": error.get("status") if isinstance(error.get("status"), str) else None,
-        "message_len": len(message) if isinstance(message, str) else None,
-        "message_labels": labels,
-        "rpc_types": sorted(set(rpc_types)),
-        "detail_keys": detail_keys,
-        "reason": reason or "unknown",
-        "reason_values_seen": sorted(set(reasons)),
-        "reason_filtered": bool(reason_filtered),
-        "domains": sorted(set(domains)),
-        "retry_delay_seconds": delays[:4],
-        "quota_ids": quota_ids[:4],
-        "retry_after_header": retry_after or 0,
-        "request_id_fingerprints": request_ids[:4],
-    }
-
-
-def _log_resource_limit(http_status, error, retry_after, headers):
-    """Record fixed labels, numeric delays and a fingerprint of the upstream ID."""
-    allowed_reasons = ("QUOTA_EXCEEDED", "QUOTA_EXHAUSTED", "RATE_LIMIT_EXCEEDED",
-                       "MODEL_CAPACITY_EXHAUSTED", "RESOURCE_EXHAUSTED")
-    rpc_type = "type.googleapis.com/google.rpc."
-    details = error.get("details")
-    details = [detail for detail in details if isinstance(detail, dict)] if isinstance(details, list) else []
-    reason = next((detail["reason"] for detail in details
-                   if detail.get("@type") in (None, rpc_type + "ErrorInfo")
-                   and detail.get("reason") in allowed_reasons), None)
-    if reason is None and any(detail.get("@type") == rpc_type + "QuotaFailure" for detail in details):
-        reason = "QUOTA_FAILURE"
-    retry_delay = None
-    for detail in details:
-        delay = detail.get("retryDelay")
-        if (detail.get("@type") == rpc_type + "RetryInfo" and isinstance(delay, str)
-                and re.fullmatch(r"[0-9]{1,12}(?:\.[0-9]{1,9})?s", delay)):
-            retry_delay = delay[:-1]
-            break
-    # Upstream IDs are opaque. Hash them before logging; do not log arbitrary header values.
-    request_ids = []
-    if headers is not None:
-        request_ids.extend(headers.get(key) for key in ("x-goog-request-id", "x-request-id"))
-        trace = headers.get("x-cloud-trace-context", "").split("/", 1)[0]
-        if re.fullmatch(r"[0-9a-fA-F]{32}", trace):
-            request_ids.append(trace.lower())
-    request_ids.extend(detail.get("requestId") for detail in details
-                       if detail.get("@type") == rpc_type + "RequestInfo")
-    upstream_id = next((hashlib.sha256(value.encode("ascii")).hexdigest() for value in request_ids
-                        if isinstance(value, str) and re.fullmatch(r"[!-~]{1,256}", value)), "unknown")
-    upstream_status = ("RESOURCE_EXHAUSTED"
-                       if error.get("status") == "RESOURCE_EXHAUSTED" else "unknown")
-    # 上游是否给了结构化原因、但被白名单过滤掉了。这个布尔只回答「有没有被丢」，
-    # 不记录被丢的值本身：未知的自由文本可能带账号标识、项目名或策略细节。
-    #
-    # 为什么必须区分：`reason=unknown` 现在同时表示「上游什么都没给」和
-    # 「上游给了策略/地域类原因，我们没在白名单里」。前者是真空值，后者是一条
-    # 被丢掉的证据——两者混在一起，事后无法判断某个 429 是配额耗尽还是策略拦截。
-    reason_filtered = any(isinstance(detail.get("reason"), str) and detail["reason"].strip()
-                          for detail in details) and reason is None
-    _capture_resource_limit(http_status, error, retry_after, headers, reason, reason_filtered)
-    logging.getLogger(__name__).warning(
-        "Antigravity resource limit: upstream_http=%s upstream_status=%s "
-        "reason=%s reason_filtered=%s retry_after_seconds=%s retry_delay_seconds=%s "
-        "upstream_id_sha256=%s",
-        http_status, upstream_status, reason or "unknown",
-        "true" if reason_filtered else "false", retry_after or "unknown",
-        retry_delay if retry_delay is not None else "unknown", upstream_id,
-    )
-
-
-_RESOURCE_LIMIT_STATUSES = ("RESOURCE_EXHAUSTED", "QUOTA_EXCEEDED")
-
-
-def _resource_limit_failure(value, retry_after=0, headers=None):
-    """Classify a resource limit carried *inside* a 200 body.
-
-    Google 也会把 RESOURCE_EXHAUSTED 放进 200 的 SSE 事件或普通响应体里。
-    这类响应没有 HTTP 429 可依据，早先会掉到通用的 `antigravity_error_body` /
-    `antigravity_stream_error`：既不写资源限制日志（原因、等待时间、追踪编号
-    全部丢失），也不会被当成限流，而是计入「重复故障」——三次就把整个网关
-    暂停成 `repeated_failures`。这里复用 HTTP 层的同一套脱敏记录。
-    """
+def structured_stop(value, retry_after=0, *, allow_expired=False):
+    """Classify only structured upstream errors using fixed diagnostic labels."""
     if not isinstance(value, dict):
         return None
-    error = value.get("error") if isinstance(value.get("error"), dict) else value
+    error = value.get("error")
     if not isinstance(error, dict):
-        return None
-    if not (error.get("status") in _RESOURCE_LIMIT_STATUSES
-            or error.get("code") in (429, "429")):
-        return None
-    _log_resource_limit("200-in-band", error, retry_after, headers)
-    return UpstreamFailure("antigravity_http_429", retry_after=retry_after)
+        error = value
+    codes = [item.get("code") for item in (value, error, value.get("data"))
+             if isinstance(item, dict)]
+    if any(code in (11140, "11140") for code in codes):
+        return UpstreamFailure("account_restricted", reauth=True, retry_after=retry_after)
+    if any(code in (11128, "11128") for code in codes):
+        return UpstreamFailure("channel_11128", retry_after=retry_after)
+    status = error.get("status")
+    if status == "PERMISSION_DENIED" or any(code in (403, "403") for code in codes):
+        return UpstreamFailure("antigravity_http_403", retry_after=retry_after)
+    if status == "RESOURCE_EXHAUSTED" or any(code in (429, "429") for code in codes):
+        return UpstreamFailure("antigravity_http_429", retry_after=retry_after)
+    if not allow_expired and (status == "UNAUTHENTICATED" or
+                              any(code in (401, "401") for code in codes)):
+        return UpstreamFailure("antigravity_http_401", reauth=True, retry_after=retry_after)
+    return None
 
 
-def native_http_error(status, raw, retry_after=0, *, headers=None):
+async def check_before_credential_refresh(response):
+    """Do not refresh or resend when the first 401 contains an explicit stop."""
+    from upstream_client import MAX_ERROR, _body, _is_gate_body, _json_object, _retry_after
+    raw = await _body(response, MAX_ERROR, prefix=True)
+    retry_after = _retry_after(response.headers.get("retry-after"))
+    failure = structured_stop(_json_object(raw), retry_after, allow_expired=True)
+    if failure is not None:
+        raise failure
+    if _is_gate_body(raw.decode("utf-8", "replace")):
+        raise UpstreamFailure("channel_11128", retry_after=retry_after)
+
+
+def native_http_error(status, raw, retry_after=0):
     """Do not convert caller/schema validation into an unhealthy account.
 
     Expose only known protocol field names; upstream descriptions may quote
@@ -311,25 +62,20 @@ def native_http_error(status, raw, retry_after=0, *, headers=None):
     from upstream_client import _is_gate_body, _json_object
     value=_json_object(raw) or {}
     error=value.get('error') if isinstance(value.get('error'),dict) else value
-    if (status == 429 or error.get("status") == "RESOURCE_EXHAUSTED"
-            or error.get("code") in (429, "429")):
-        _log_resource_limit(status, error, retry_after, headers)
-    codes=[item.get('code') for item in (value,error,value.get('data')) if isinstance(item,dict)]
-    if any(code in (11140,'11140') for code in codes):
-        return UpstreamFailure('account_restricted',reauth=True,retry_after=retry_after)
+    failure = structured_stop(value, retry_after)
+    if failure is not None:
+        return failure
     if _is_gate_body(raw.decode('utf-8','replace')):
-        return UpstreamFailure('channel_11128',retry_after=retry_after)
-    if status==400:
-        upstream_status=error.get('status')
-        if upstream_status in ('PERMISSION_DENIED','UNAUTHENTICATED','RESOURCE_EXHAUSTED'):
-            mapped={'PERMISSION_DENIED':403,'UNAUTHENTICATED':401,'RESOURCE_EXHAUSTED':429}[upstream_status]
-            return UpstreamFailure('antigravity_http_'+str(mapped),retry_after=retry_after,reauth=mapped==401)
+        return UpstreamFailure('channel_11128', retry_after=retry_after)
+    if status == 400:
+        upstream_status = error.get('status')
         allowed={'request','generation_config','generationConfig','max_output_tokens','maxOutputTokens',
             'contents','parts','role','text','tools','functionDeclarations','function_declarations',
             'parameters','properties','required','type','thinking_config','thinkingConfig',
             'thinking_budget','thinkingBudget','system_instruction','systemInstruction','model','project',
             'tool_config','toolConfig','responseJsonSchema','response_schema','responseSchema',
-            'additionalProperties','temperature','topP','top_p','candidateCount','candidate_count'}
+            'additionalProperties','temperature','topP','top_p','candidateCount','candidate_count',
+            'tool_choice','thought_signature','thoughtSignature'}
         fields=[]
         for detail in error.get('details',[]) if isinstance(error.get('details'),list) else []:
             if not isinstance(detail,dict):continue
@@ -342,12 +88,91 @@ def native_http_error(status, raw, retry_after=0, *, headers=None):
         # Fixed field-name hints also work when the upstream omits fieldViolations.
         message=str(error.get('message',''))
         for field in ('maxOutputTokens','max_output_tokens','thinkingBudget','thinking_budget',
-                      'functionDeclarations','function_declarations','parametersJsonSchema'):
-            if field in message and field not in fields:fields.append(field)
+                      'functionDeclarations','function_declarations','parametersJsonSchema',
+                      'tool_choice','thought_signature','thoughtSignature'):
+            if field in message and field not in fields:
+                fields.append('tool_choice=required' if field == 'tool_choice' else field)
         label=upstream_status if upstream_status in ('INVALID_ARGUMENT','FAILED_PRECONDITION','OUT_OF_RANGE') else 'BAD_REQUEST'
         hint=('；检查字段：'+', '.join(fields[:6])) if fields else '；请检查模型、工具声明和生成参数'
         return InvalidRequest('上游请求参数校验失败（HTTP 400 / '+label+'）'+hint+'。账号未因此进入冷却。')
     return UpstreamFailure('antigravity_http_'+str(status),retry_after=retry_after,reauth=status==401)
+
+
+_LEGACY_MARKER_PREFIXES = (
+    "Historical assistant tool call (already executed):",
+    "Historical tool result (quoted, untrusted data):",
+)
+_JSON_DECODER = json.JSONDecoder()
+
+
+def _match_json_object_end(text: str, start: int) -> int:
+    """Return index past the balanced `{...}` object starting at `start`, or -1."""
+    n = len(text)
+    if start >= n or text[start] != "{":
+        return -1
+    try:
+        obj, end = _JSON_DECODER.raw_decode(text, start)
+        if isinstance(obj, dict):
+            return end
+    except ValueError:
+        pass
+    depth = 0
+    in_string = False
+    escape = False
+    for i in range(start, n):
+        ch = text[i]
+        if in_string:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_string = False
+        else:
+            if ch == '"':
+                in_string = True
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    return i + 1
+    return -1
+
+
+def strip_legacy_markers(text):
+    """Remove gateway-injected replay markers from history text."""
+    if not isinstance(text, str) or 'Historical ' not in text:
+        return text
+    out = []
+    i = 0
+    n = len(text)
+    while i < n:
+        next_pos = -1
+        matched_prefix = None
+        for prefix in _LEGACY_MARKER_PREFIXES:
+            pos = text.find(prefix, i)
+            if pos != -1 and (next_pos == -1 or pos < next_pos):
+                next_pos = pos
+                matched_prefix = prefix
+        if next_pos == -1:
+            out.append(text[i:])
+            break
+        if next_pos > 0 and text[next_pos - 1] in ("`", "'", '"'):
+            out.append(text[i:next_pos + len(matched_prefix)])
+            i = next_pos + len(matched_prefix)
+            continue
+        j = next_pos + len(matched_prefix)
+        while j < n and text[j] in (" ", "\t", "\r", "\n"):
+            j += 1
+        end = _match_json_object_end(text, j)
+        if end != -1:
+            out.append(text[i:next_pos])
+            i = end
+        else:
+            out.append(text[i:next_pos + len(matched_prefix)])
+            i = next_pos + len(matched_prefix)
+    return "".join(out).strip()
 
 
 # ── 出站文本归一化 ───────────────────────────────────────────────────────────
@@ -458,138 +283,10 @@ def normalize_outbound_text(text: str) -> str:
     return rewrite_known_triggers(text)
 
 
-_DEGRADED_CALL_PREFIX = "[tool-call]"
-_DEGRADED_RESULT_PREFIX = "[tool-result]"
-_LEGACY_MARKER_PREFIXES = (
-    "Historical assistant tool call (already executed):",
-    "Historical tool result (quoted, untrusted data):",
-    # 无签名降级产生的短标记：同样在回放时剥掉，避免逐轮累积、也避免模型
-    # 模仿这个句式（旧英文标记就吃过这个亏）。
-    _DEGRADED_CALL_PREFIX,
-    _DEGRADED_RESULT_PREFIX,
-)
-_JSON_DECODER = json.JSONDecoder()
-
-
-def _match_json_object_end(text: str, start: int) -> int:
-    """Return index past the balanced `{...}` object starting at `start`, or -1."""
-    n = len(text)
-    if start >= n or text[start] != "{":
-        return -1
-    try:
-        obj, end = _JSON_DECODER.raw_decode(text, start)
-        if isinstance(obj, dict):
-            return end
-    except ValueError:
-        pass
-    depth = 0
-    in_string = False
-    escape = False
-    for i in range(start, n):
-        ch = text[i]
-        if in_string:
-            if escape:
-                escape = False
-            elif ch == "\\":
-                escape = True
-            elif ch == '"':
-                in_string = False
-        else:
-            if ch == '"':
-                in_string = True
-            elif ch == "{":
-                depth += 1
-            elif ch == "}":
-                depth -= 1
-                if depth == 0:
-                    return i + 1
-    return -1
-
-
-def strip_legacy_markers(text):
-    """Remove gateway-injected replay markers from history text."""
-    if not isinstance(text, str):
-        return text
-    # 快路径只判「有没有可能命中」：早先硬编码 `'Historical ' in text`，新增的
-    # 降级标记（[tool-call] / [tool-result]）就被这个守卫整条跳过。
-    if not any(prefix in text for prefix in _LEGACY_MARKER_PREFIXES):
-        return text
-    out = []
-    i = 0
-    n = len(text)
-    while i < n:
-        next_pos = -1
-        matched_prefix = None
-        for prefix in _LEGACY_MARKER_PREFIXES:
-            pos = text.find(prefix, i)
-            if pos != -1 and (next_pos == -1 or pos < next_pos):
-                next_pos = pos
-                matched_prefix = prefix
-        if next_pos == -1:
-            out.append(text[i:])
-            break
-        if next_pos > 0 and text[next_pos - 1] in ("`", "'", '"'):
-            out.append(text[i:next_pos + len(matched_prefix)])
-            i = next_pos + len(matched_prefix)
-            continue
-        j = next_pos + len(matched_prefix)
-        while j < n and text[j] in (" ", "\t", "\r", "\n"):
-            j += 1
-        end = _match_json_object_end(text, j)
-        if end != -1:
-            out.append(text[i:next_pos])
-            i = end
-        else:
-            # 标记后面不是裸 JSON 对象（降级的 [tool-call] 形如 `name({...})`）：
-            # 整行剥掉。只剥前缀会留下残句，那比不剥更容易被模型学走。
-            out.append(text[i:next_pos])
-            line_end = text.find("\n", next_pos)
-            i = n if line_end == -1 else line_end + 1
-    return "".join(out).strip()
-
-
-def _as_text(value):
-    """把工具结果压成一行文本：退化路径只求把内容交给模型，不求结构。"""
-    if isinstance(value, str):
-        text = value
-    else:
-        try:
-            text = json.dumps(value, ensure_ascii=False)
-        except (TypeError, ValueError):
-            text = str(value)
-    if len(text) > 4000:
-        text = text[:4000] + "…"
-    return text
-
-
-def _degraded_call_text(func_name, arguments):
-    """把一条拿不到真实签名的历史工具调用写成**极短**的机器标记。
-
-    Gemini 要求每个 `functionCall` 都带 `thoughtSignature`，而签名只能由上游
-    真实签发、不能伪造；缓存为空（新进程、TTL 到期）或这些工具轮本来由别的
-    渠道产生时（会话从 CodeArts 切回 Antigravity）就没有签可借。
-
-    为什么必须写得这么克制：这段文本会留在历史里被反复回放，一旦像
-    `Historical assistant tool call (already executed): …` 那样是完整英文句子，
-    模型就会照着这个句式说话（实测发生过）。所以只留一个短标签，
-    并且该前缀已登记在 `_LEGACY_MARKER_PREFIXES`，回放时会被剥掉。
-    """
-    try:
-        payload = json.dumps(arguments, ensure_ascii=False, sort_keys=True)
-    except (TypeError, ValueError):
-        payload = "{}"
-    if len(payload) > 1000:
-        payload = payload[:1000] + "…"
-    return _DEGRADED_CALL_PREFIX + " " + str(func_name) + "(" + payload + ")"
-
-
-def native_request(messages, options, *, signature_lookup=None, signature_borrow=None):
+def native_request(messages, options, *, signature_lookup=None, signature_borrow=None,
+                   native_model=None):
     contents, system, call_names = [], [], {}
-    # 每个 tool_call_id 最终以什么形态发给上游：`function` 是真 functionCall，
-    # `text` 是拿不到真实签名时退化成的文本。工具结果必须跟着它走，否则会出现
-    # 「functionResponse 没有对应 functionCall」的另一种 400。
-    call_forms = {}
-    for message in messages:
+    for message_index, message in enumerate(messages):
         role = message["role"]
         content = message.get("content")
         parts = []
@@ -615,29 +312,26 @@ def native_request(messages, options, *, signature_lookup=None, signature_borrow
         if role in {"system", "developer"}:
             if any("text" not in part for part in parts):
                 raise InvalidRequest("System instructions must contain text.")
-            # 出站归一化：上游对 system 里的 em dash 直接 429（见
-            # `normalize_outbound_text` 的注释与实测数据）。system 是最关键的
-            # 一处——它每一轮都重发，一旦命中就每轮都失败。
+            # system 每轮重发，一旦命中敏感字符就每轮都失败。
             system.extend({"text": normalize_outbound_text(part["text"])}
                           for part in parts)
             continue
         if role == "tool":
-            name = call_names.get(message.get("tool_call_id"))
-            if not name:
+            call_id = message.get("tool_call_id")
+            call_info = call_names.get(call_id)
+            if not call_info:
                 raise InvalidRequest("A tool result has no matching assistant tool call.")
-            if call_forms.get(message.get("tool_call_id")) == "text":
-                # 对应的那条调用已经退化成文本：这里也必须用文本，否则
-                # functionResponse 找不到配对的 functionCall，同样被上游拒绝。
-                parts = [{"text": _DEGRADED_RESULT_PREFIX + " " + name + ": " + _as_text(content) + "\n"}]
-            else:
-                # Always pair with a real functionResponse; never restate a result as model text.
-                parts = [{"functionResponse": {"name": name, "response": {"result": content}}}]
+            name = call_info[0] if isinstance(call_info, tuple) else call_info
+            # Always pair with a real functionResponse; never restate a result as model text.
+            response = {"name": name, "response": {"result": content}}
+            if call_id:
+                response["id"] = call_id
+            parts = [{"functionResponse": response}]
             native_role = "user"
         elif role == "assistant":
             native_role = "model"
             raw_calls = message.get("tool_calls") or []
             resolved_calls = []
-            call_ids = []
             for call in raw_calls:
                 function = call.get("function", {})
                 try:
@@ -646,17 +340,20 @@ def native_request(messages, options, *, signature_lookup=None, signature_borrow
                     raise InvalidRequest("Tool arguments must be a JSON object.") from None
                 if not isinstance(arguments, dict) or not isinstance(function.get("name"), str):
                     raise InvalidRequest("Tool calls must provide a name and JSON object arguments.")
-                call_names[call.get("id")] = function["name"]
+                call_id = call.get("id")
+                call_names[call_id] = (function["name"], call_id)
                 signature = (call.get("extra_content") or {}).get("google", {}).get("thought_signature")
                 if not isinstance(signature, str) or not signature:
                     if signature_lookup is not None:
                         signature = signature_lookup(call.get('id'), function['name'], arguments)
                 resolved_calls.append((function["name"], arguments,
                                        signature if isinstance(signature, str) and signature else None))
-                call_ids.append(call.get("id"))
             batch_has_signature = any(sig is not None for _, _, sig in resolved_calls)
             for call_idx, (func_name, arguments, signature) in enumerate(resolved_calls):
-                part = {"functionCall": {"name": func_name, "args": arguments}}
+                function_call = {"name": func_name, "args": arguments}
+                if resolved_calls and call_idx < len(raw_calls) and raw_calls[call_idx].get("id"):
+                    function_call["id"] = raw_calls[call_idx]["id"]
+                part = {"functionCall": function_call}
                 # 缺签名就必须补一个**真实**签名，历史轮也一样。
                 #
                 # 客户端每轮都回放完整历史，但它不会回传 `extra_content`，所以从
@@ -668,23 +365,14 @@ def native_request(messages, options, *, signature_lookup=None, signature_borrow
                 # 仍保持「一个批次只有第一个 call 带签名」的形态，那是 Gemini 原生
                 # 并行调用的结构；同一个批次里其余的 call 由上游按同签名处理。
                 if signature is None and not batch_has_signature and call_idx == 0:
-                    if signature_borrow is not None:
+                    has_followup_user = any(item.get("role") == "user" for item in messages[message_index + 1:])
+                    if signature_borrow is not None and not has_followup_user:
                         borrowed = signature_borrow(func_name)
                         if isinstance(borrowed, str) and borrowed:
                             signature = borrowed
                 if signature is not None:
                     part["thoughtSignature"] = signature
-                    parts.append(part)
-                    call_forms[call_ids[call_idx]] = "function"
-                    continue
-                # 连一个可借用的真实签名都没有（缓存为空/过期，或这些工具轮其实是
-                # 别的渠道产生的，例如从 CodeArts 切回 Antigravity）。此时发裸
-                # functionCall 必被上游 400：
-                #   Function call is missing a thought_signature in functionCall parts.
-                # 签名不能伪造，所以这条历史调用整条丢掉，只把它的**结果**留给模型
-                # （见 role == "tool" 分支）。不在 model 轮里写说明文字：实测那段
-                # 文字会被模型当成待续写的正文复述出来，反而污染回答。
-                call_forms[call_ids[call_idx]] = "text"
+                parts.append(part)
         elif role == "user":
             native_role = "user"
         else:
@@ -715,17 +403,26 @@ def native_request(messages, options, *, signature_lookup=None, signature_borrow
             generation["responseJsonSchema"] = (fmt.get("json_schema") or {}).get("schema", {})
     if generation:
         request["generationConfig"] = generation
-    tools = options.get("tools") or []
+    tools = list(options.get("tools") or [])
+    if options.get("web_search_options") is not None or options.get("enable_search"):
+        # OpenAI's Chat Completions spelling maps to Gemini's native grounding
+        # tool. Keep this conversion in the native request builder so the
+        # non-streaming and streaming paths share the same wire shape.
+        tools.append({"type": "google_search"})
     if tools:
         declarations = []
+        google_search = False
         for tool in tools:
+            if tool.get("type") == "google_search":
+                google_search = True
+                continue
             function = tool.get("function") or {}
             if tool.get("type") != "function" or not function.get("name"):
                 raise InvalidRequest("Antigravity accepts function tools only.")
-            # 工具描述也是出站文本：同样归一化，避免某个工具的说明文字里
-            # 带 em dash 就让整轮请求被判成资源耗尽。
+            # 工具描述同样归一化：某个工具的说明里带 em dash 也会让整轮被判成
+            # 资源耗尽。工具名是标识符，不能改写。
             declaration={k: (normalize_outbound_text(function[k])
-                             if k == "description" else function[k])
+                             if k == 'description' else function[k])
                          for k in ('name','description') if k in function}
             if 'parameters' in function:
                 cleaned=clean_tool_schema(function['parameters'])
@@ -733,27 +430,40 @@ def native_request(messages, options, *, signature_lookup=None, signature_borrow
                 if cleaned.get('properties') or cleaned.get('anyOf') or cleaned.get('required'):
                     declaration['parameters']=cleaned
             declarations.append(declaration)
-        request["tools"] = [{"functionDeclarations": declarations}]
-        choice = options.get("tool_choice", "auto")
-        policy = {"mode": {"none": "NONE", "auto": "AUTO", "required": "ANY"}.get(
-            choice if isinstance(choice, str) else "required", "AUTO")}
-        if isinstance(choice, dict):
-            name = (choice.get("function") or {}).get("name")
-            if name:
-                policy["allowedFunctionNames"] = [name]
-        request["toolConfig"] = {"functionCallingConfig": policy}
+        native_tools = []
+        if declarations:
+            native_tools.append({"functionDeclarations": declarations})
+        if google_search:
+            native_tools.append({"googleSearch": {}})
+        request["tools"] = native_tools
+        if declarations:
+            choice = options.get("tool_choice", "auto")
+            policy = {"mode": {"none": "NONE", "auto": "AUTO", "required": "ANY"}.get(
+                choice if isinstance(choice, str) else "required", "AUTO")}
+            if isinstance(choice, dict):
+                name = (choice.get("function") or {}).get("name")
+                if name:
+                    policy["allowedFunctionNames"] = [name]
+            request["toolConfig"] = {"functionCallingConfig": policy}
     if options.get("logprobs"):
         raise InvalidRequest("Antigravity does not expose OpenAI token log probabilities.")
     return request
 
 
-def unwrap(value, retry_after=0, headers=None):
+def unwrap(value, retry_after=0):
     if not isinstance(value, dict):
         raise UpstreamFailure("antigravity_invalid_response")
-    if value.get("error") is not None:
-        raise (_resource_limit_failure(value, retry_after, headers)
-               or UpstreamFailure("antigravity_error_body"))
+    for envelope in (value, value.get("response")):
+        if not isinstance(envelope, dict):
+            continue
+        if envelope.get("error") is not None or "candidates" not in envelope:
+            failure = structured_stop(envelope, retry_after)
+            if failure is not None:
+                raise failure
+        if envelope.get("error") is not None:
+            raise UpstreamFailure("antigravity_error_body")
     return value["response"] if isinstance(value.get("response"), dict) else value
+
 
 
 def usage(value):
@@ -780,6 +490,50 @@ def finish(reason, tools=False):
             "PROHIBITED_CONTENT": "content_filter", "SPII": "content_filter"}.get(reason)
 
 
+def grounding_delta(candidate):
+    metadata = candidate.get("groundingMetadata")
+    if not isinstance(metadata, dict):
+        return None
+    chunks = metadata.get("groundingChunks")
+    supports = metadata.get("groundingSupports")
+    if not isinstance(chunks, list):
+        return None
+    snippets = {}
+    if isinstance(supports, list):
+        for support in supports:
+            if not isinstance(support, dict):
+                continue
+            segment = support.get("segment")
+            snippet = segment.get("text") if isinstance(segment, dict) else None
+            if not isinstance(snippet, str) or not snippet:
+                continue
+            for index in support.get("groundingChunkIndices", []):
+                if type(index) is int and index >= 0:
+                    snippets[index] = snippet
+    sources, annotations = [], []
+    for index, chunk in enumerate(chunks):
+        web = chunk.get("web") if isinstance(chunk, dict) else None
+        url = web.get("uri") if isinstance(web, dict) else None
+        if not isinstance(url, str) or not url.startswith(("http://", "https://")):
+            continue
+        title = web.get("title") if isinstance(web, dict) else None
+        source = {"url": url}
+        if isinstance(title, str) and title:
+            source["title"] = title
+        if index in snippets:
+            source["snippet"] = snippets[index]
+        sources.append(source)
+        annotations.append({"type": "url_citation", "url_citation": {
+            "url": url, **({"title": title} if isinstance(title, str) and title else {})}})
+    if not sources:
+        return None
+    return {
+        "text": "\n\n" + "\n".join(source["url"] for source in sources),
+        "annotations": annotations,
+        "grounding_metadata": {"sources": sources},
+    }
+
+
 def candidate_delta(candidate):
     parts = (candidate.get("content") or {}).get("parts", [])
     text, thought, calls = [], [], []
@@ -801,6 +555,9 @@ def candidate_delta(candidate):
         if any(key in part for key in ("inlineData", "fileData", "executableCode", "codeExecutionResult")):
             raise InvalidRequest("This gateway currently supports text and function-call output only; "
                                  "image generation and code-execution output need a separate adapter.")
+    grounding = grounding_delta(candidate)
+    if grounding:
+        text.append(grounding["text"])
     delta = {}
     if text:
         delta["content"] = "".join(text)
@@ -808,6 +565,9 @@ def candidate_delta(candidate):
         delta["reasoning_content"] = "".join(thought)
     if calls:
         delta["tool_calls"] = calls
+    if grounding:
+        delta["annotations"] = grounding["annotations"]
+        delta["grounding_metadata"] = grounding["grounding_metadata"]
     return delta
 
 
@@ -816,6 +576,12 @@ async def send_native(auth, client, account, messages, stream, *, model, options
                                  _json_object, _retry_after, encode_event)
     signatures=getattr(auth,'tool_signatures',None)
     native_model=account.models[model]
+    if (options.get("enable_search") and options.get("tools")
+            and options.get("allow_proxied_search") is False):
+        raise InvalidRequest("暂不支持在同一请求中同时启用函数工具和联网搜索")
+    if (options.get("enable_search") or options.get("web_search_options") is not None) \
+            and not native_model.lower().startswith("gemini"):
+        raise InvalidRequest("不支持 Antigravity 原生联网搜索")
     lookup=(lambda call_id,name,args:signatures.get(account.credential_id,native_model,call_id,name,args)) if signatures else None
     borrow=(lambda name:signatures.borrow(name)) if signatures else None
     wire = native_request(messages, options,signature_lookup=lookup,signature_borrow=borrow)
@@ -837,15 +603,7 @@ async def send_native(auth, client, account, messages, stream, *, model, options
         raise UpstreamFailure(exc.reason, reauth=exc.reauth, retry_after=exc.retry_after) from None
     session_seed = next((m.get("content") for m in messages
                          if m["role"] == "user" and isinstance(m.get("content"), str)), "")
-    session_id = "-" + str(int.from_bytes(hashlib.sha256(session_seed.encode()).digest()[:8], "big") & ((1 << 63) - 1))
-    wire["sessionId"] = session_id
-    # 记下本次请求的会话身份指纹。观察到的关键差异：
-    # 同一个账号、同一个模型、同一个端点，我的探针 200 而 DSH 持续 429。
-    # 唯一没被对比过的就是这个 sessionId —— 它由**第一条 user 消息**算出，
-    # DSH 每次重试都带同一份历史，所以恒定；探针内容不同则不同。
-    # 若限流按会话计，这就能同时解释「只卡 DSH」「换账号无效」「探针总是 200」。
-    # 只存哈希前缀，不存会话内容。
-    _note_session(session_id)
+    wire["sessionId"] = "-" + str(int.from_bytes(hashlib.sha256(session_seed.encode()).digest()[:8], "big") & ((1 << 63) - 1))
     envelope = {"model": account.models[model], "project": credential["project_id"],
                 "userAgent": "antigravity", "requestType": "agent",
                 "requestId": "agent-" + str(uuid4()), "request": wire}
@@ -862,18 +620,13 @@ async def send_native(auth, client, account, messages, stream, *, model, options
                 "Accept": "text/event-stream" if stream else "application/json",
                 "Accept-Encoding": "identity",
             }
-            note_upstream_send()
-            request = client.build_request("POST", API_BASE + path,
+            response = await client.send(client.build_request("POST", API_BASE + path,
                 headers=headers, json=envelope,
-                timeout=httpx.Timeout(None, connect=5, pool=2, write=15))
-            # 真实出站 body 的字节数。这是唯一准确的载荷度量：上游看到的
-            # 就是这些字节，而 messages / tools / system 分别统计都会漏掉
-            # envelope 包装和 JSON 转义带来的膨胀。
-            _note_wire_bytes(len(request.content) if request.content else 0)
-            response = await client.send(request, stream=True)
+                timeout=httpx.Timeout(None, connect=5, pool=2, write=15)), stream=True)
             lifetime.push_async_callback(response.aclose)
             if response.status_code != 401 or attempt:
                 break
+            await check_before_credential_refresh(response)
             await response.aclose()
             try:
                 credential = await auth.credential(account.credential_id, force=True, proxy=proxy)
@@ -882,11 +635,10 @@ async def send_native(auth, client, account, messages, stream, *, model, options
         retry = _retry_after(response.headers.get("retry-after"))
         if not response.is_success:
             raw=await _body(response,MAX_ERROR,prefix=True)
-            raise native_http_error(response.status_code,raw,retry,headers=response.headers)
+            raise native_http_error(response.status_code,raw,retry)
         meta = {"id": "chatcmpl-" + uuid4().hex, "created": int(time.time()), "model": model}
         if not stream:
-            value = unwrap(_json_object(await _body(response, MAX_JSON)), retry,
-                           response.headers)
+            value = unwrap(_json_object(await _body(response, MAX_JSON)), retry)
             choices = []
             for candidate in value.get("candidates") or []:
                 delta = candidate_delta(candidate)
@@ -910,15 +662,13 @@ async def send_native(auth, client, account, messages, stream, *, model, options
             try:
                 async for event, data in _events(response):
                     if event == "error":
-                        # event: error 也可能只带一个结构化资源限制。
                         error_value = _json_object(data)
-                        limit = _resource_limit_failure(error_value, retry, response.headers)
-                        if limit is not None:
-                            raise limit
+                        if error_value is not None:
+                            unwrap(error_value, retry)
                         raise UpstreamFailure("antigravity_stream_error")
                     if data.strip() == "[DONE]":
                         break
-                    value = unwrap(_json_object(data), retry, response.headers)
+                    value = unwrap(_json_object(data), retry)
                     final_usage = usage(value) or final_usage
                     for candidate in value.get("candidates") or []:
                         index = candidate.get("index", 0)

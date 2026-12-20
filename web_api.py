@@ -29,6 +29,7 @@ from account_manager import AccountManager, PoolUnavailable, UpstreamFailure, _S
 from bridge_client import BridgeError, PackBridge
 from config import Settings
 from antigravity_auth import AntigravityAuth, OAuthFailure, model_pool
+from chatgpt_auth import ChatGPTAuth, ChatGPTFailure
 from plugin_gateway import PluginGateway, PluginGatewayError
 from protection import DispatchProtection, ProtectionBlocked
 import desktop_update
@@ -47,12 +48,12 @@ router = APIRouter()
 # 出站都在本进程，和插件里的 `gemini`（网页 Cookie 逆向）完全是两回事。它必须
 # 出现在 CHANNELS 里，否则 `/v1/models` 会把它过滤掉、渠道页也没有入口。
 CHANNELS = ("codearts", "buddy", "workbuddy", "qoder", "qodercn", "trae",
-            "raccoon", "zcode", "minimax", "antigravity", "gemini_api")
+            "raccoon", "zcode", "minimax", "antigravity", "gemini_api", "chatgpt")
 RETIRED_CHANNELS = ("loomy",)
 # 本机持有的渠道（凭据在本进程，不转发给 pack.js）。写成集合而不是散落的
 # `!= "antigravity"` 判断：新增一个本机渠道时，漏改一处就会让它被当成插件渠道
 # 去调 bridge，页面表现为「账号消失了」或「操作失败」。
-LOCAL_CHANNELS = frozenset({"antigravity", "gemini_api"})
+LOCAL_CHANNELS = frozenset({"antigravity", "gemini_api", "chatgpt"})
 COOKIE = "gateway_ui_session"
 TTL = 8 * 3600
 RELEASE_PAGE = "https://github.com/a-freshcat/turn-model-free/releases"
@@ -285,8 +286,15 @@ def channel_capabilities(channel: str) -> dict:
         # refresh=True 是真的：按钮按下会重拉 `/v1beta/models`，既对齐官方模型
         # 目录，也顺带用一次目录查询验证密钥还有效（被撤销时 400 API_KEY_INVALID，
         # 账号会被停用）。声明 False 会让页面留一个看着能点、实际什么都不做的按钮。
+        # The API-key channel has no quota package to aggregate, but it still
+        # exposes the balances RPC with an honest empty reading. Keeping this
+        # capability enabled lets the UI distinguish "no package data" from a
+        # missing endpoint.
         return {"claim": False, "checkin": False, "creditStatus": False,
-                "balances": False, "refresh": True, "plugin": False, "login": "key"}
+                "balances": True, "refresh": True, "plugin": False, "login": "key"}
+    if channel == "chatgpt":
+        return {"claim": False, "checkin": False, "creditStatus": False,
+                "balances": True, "refresh": True, "plugin": False, "login": "oauth"}
     return {
         "claim": channel in _PLUGIN_CLAIM,
         "checkin": False,       # 没有后台签到引擎（自动签到是插件的调度，不在本机）
@@ -536,7 +544,7 @@ def guard_rejection(request: Request):
     """
     origin = request.headers.get("origin")
     if origin is not None and not same_origin(request):
-        return failure("请求来源不是本机页面，已拒绝", 403)
+        return failure("请求来源不是本机页面，已拒绝", 401)
     return failure("请先连接本机网关", 401)
 
 
@@ -572,6 +580,8 @@ class WebManager:
         self.bootstrap = os.environ.pop("GATEWAY_UI_BOOTSTRAP", "")
         self.ag = AntigravityAuth(path.parent / ".gateway-auth")
         self.upstream.antigravity = self.ag
+        self.chatgpt = ChatGPTAuth(path.parent / ".gateway-auth")
+        self.upstream.chatgpt = self.chatgpt
         # 12 家渠道的登录委托给插件的 channel-pack（Node 子进程）。
         # 桥是惰性启动的：只用 antigravity 的用户不必为它付进程开销。
         self.bridge = PackBridge()
@@ -684,6 +694,9 @@ class WebManager:
                 if state.account.driver == "antigravity":
                     async with self.ag.refresh_locks.setdefault(state.account.credential_id, anyio.Lock()):
                         await anyio.to_thread.run_sync(self.ag.store.delete, state.account.credential_id)
+                elif state.account.driver == "chatgpt":
+                    async with self.chatgpt.refresh_locks.setdefault(state.account.credential_id, anyio.Lock()):
+                        await anyio.to_thread.run_sync(self.chatgpt.store.delete, state.account.credential_id)
 
     async def save_oauth_account(self, id_: str, credential: dict):
         models = {"antigravity/" + name: name for name in credential.get("catalog", {})}
@@ -691,6 +704,22 @@ class WebManager:
             "id": id_, "channel": "antigravity", "driver": "antigravity",
             "credential_id": id_, "nickname": credential["email"], "models": models,
             "status": "active", "max_concurrency": 3,
+        }
+        def update(raw):
+            existing = next((a for a in raw["accounts"] if a["id"] == id_), None)
+            if existing is None:
+                raw["accounts"].append(account)
+            else:
+                existing.update(account, max_concurrency=existing.get("max_concurrency", 3),
+                                disabled_models=[m for m in existing.get("disabled_models", []) if m in models])
+        await self.commit(update, activate_real=True)
+
+    async def save_chatgpt_account(self, id_: str, credential: dict):
+        models = {"chatgpt/" + name: name for name in credential.get("catalog", {})}
+        account = {
+            "id": id_, "channel": "chatgpt", "driver": "chatgpt",
+            "credential_id": id_, "nickname": str(credential.get("email") or id_)[:64],
+            "models": models, "status": "active", "max_concurrency": 3,
         }
         def update(raw):
             existing = next((a for a in raw["accounts"] if a["id"] == id_), None)
@@ -715,6 +744,20 @@ class WebManager:
                 self.protection.check()
             raise
         models = {"antigravity/" + name: name for name in value.get("catalog", {})}
+        def update(raw):
+            entry = next((a for a in raw["accounts"] if a["id"] == id_), None)
+            if entry is None:
+                raise ValueError("账号已被移除")
+            entry["models"] = models
+            entry["disabled_models"] = [m for m in entry.get("disabled_models", []) if m in models]
+        await self.commit(update)
+        return value
+
+    async def refresh_chatgpt_account(self, id_: str):
+        account = next((a for a in self.pool.settings.accounts if a.id == id_), None)
+        value = await self.chatgpt.refresh_catalog(id_, proxy=self.chatgpt.resolve_proxy(
+            account.proxy if account else None))
+        models = {"chatgpt/" + name: name for name in value.get("catalog", {})}
         def update(raw):
             entry = next((a for a in raw["accounts"] if a["id"] == id_), None)
             if entry is None:
@@ -810,6 +853,14 @@ class WebManager:
                 # 明确说明「没有令牌这回事」——refreshable 为 None 时页面既不显示
                 # 需重登、也不会把刷新按钮画成可用。
                 row.update(refreshable=None, expiresAt=0, authStatus="api_key")
+            elif row["driver"] == "chatgpt":
+                try:
+                    value = await anyio.to_thread.run_sync(self.chatgpt.store.load, row["id"])
+                    row["refreshable"] = value.get("status") != "reauth"
+                    row["expiresAt"] = int(value.get("expires_at", 0) * 1000)
+                    row["authStatus"] = value.get("status", "authorized")
+                except (OSError, ValueError, KeyError):
+                    row.update(refreshable=False, authStatus="reauth")
         return result
 
     async def _delete_from_plugin(self, account_id: str) -> bool:
@@ -824,7 +875,7 @@ class WebManager:
             if provider in LOCAL_CHANNELS:
                 continue
             try:
-                value = await self.bridge.call("account.list", {"provider": provider})
+                value = await self.bridge.call("account.list", {"provider": provider}, attempts=1)
             except BridgeError:
                 continue
             ids = {row.get("id") for row in (value or {}).get("accounts") or []}
@@ -841,7 +892,7 @@ class WebManager:
     async def _plugin_channel_accounts(self, provider: str) -> list[dict]:
         """该渠道在插件里的账号原始行（含 `modelRateLimits`）。查不到返回空表。"""
         try:
-            value = await self.bridge.call("account.list", {"provider": provider})
+            value = await self.bridge.call("account.list", {"provider": provider}, attempts=1)
         except BridgeError:
             return []
         return [row for row in (value or {}).get("accounts") or []
@@ -937,7 +988,7 @@ class WebManager:
         看板就能显示「冷却 N 分钟」。
         """
         try:
-            value = await self.bridge.call("account.list", {"provider": provider})
+            value = await self.bridge.call("account.list", {"provider": provider}, attempts=1)
         except BridgeError:
             return []
         entries = [entry for entry in (value or {}).get("accounts") or []
@@ -952,7 +1003,7 @@ class WebManager:
         if placeholders:
             try:
                 answer = await self.bridge.call("credential.presence", {
-                    "provider": provider, "accountIds": placeholders})
+                    "provider": provider, "accountIds": placeholders}, attempts=1)
                 present = {k: v for k, v in (answer or {}).get("present", {}).items()
                            if isinstance(v, bool)}
             except Exception:  # noqa: BLE001 - 可选增强，任何失败都退回旧判据
@@ -1214,7 +1265,7 @@ class WebManager:
                     updated.pop(provider, None)
                 else:
                     updated[provider] = rule
-                self._write(updated, self.routing_path)
+                await anyio.to_thread.run_sync(self._write, updated, self.routing_path)
                 self.pool.routing.clear()
                 self.pool.routing.update(updated)
             return rule
@@ -1311,7 +1362,7 @@ class WebManager:
                 # 前端 `checkinById` 才能照常消费。
                 return await self.qoder_checkin_status(provider)
             try:
-                value = await self.bridge.call("credits.status", {"provider": provider})
+                value = await self.bridge.call("credits.status", {"provider": provider}, attempts=1)
             except BridgeError:
                 return {"accounts": []}
             return value or {"accounts": []}
@@ -1336,6 +1387,87 @@ class WebManager:
                         balances.append({"accountId": row["id"], "balance": balance,
                                          **({"error": value["catalog_error"]} if value.get("catalog_error") else {})})
                     except OAuthFailure as exc:
+                        balances.append({"accountId": row["id"], "balance": None, "error": str(exc)})
+                return {"accounts": balances}
+            if provider == "chatgpt":
+                def _window_label(prefix: str, seconds) -> str:
+                    if type(seconds) in (int, float) and math.isfinite(seconds) and seconds > 0:
+                        sec = int(seconds)
+                        if sec >= 6 * 86400:
+                            return f"{prefix}周额度" if prefix else "周额度"
+                        if sec >= 86400:
+                            return f"{prefix}{round(sec / 86400)}天额度"
+                        if sec >= 3600:
+                            return f"{prefix}{round(sec / 3600)}小时额度"
+                        return f"{prefix}{max(1, round(sec / 60))}分钟额度"
+                    return f"{prefix}额度" if prefix else "配额"
+
+                def _extract_chatgpt_packages(usage_payload: dict) -> list[dict]:
+                    items: list[dict] = []
+
+                    def add_window(name: str, label: str, win: dict):
+                        used = win.get("used_percent")
+                        if type(used) not in (int, float) or not math.isfinite(used):
+                            return
+                        reset_at = win.get("reset_at")
+                        reset_epoch = int(reset_at) if type(reset_at) in (int, float) and math.isfinite(reset_at) else None
+                        reset_after = win.get("reset_after_seconds")
+                        items.append({
+                            "name": name,
+                            "label": label,
+                            "remaining": round(max(0.0, min(100.0, 100.0 - float(used))), 2),
+                            "usedPercent": round(max(0.0, min(100.0, float(used))), 2),
+                            "resetAt": reset_epoch,
+                            "resetTime": reset_epoch or "",
+                            "resetAfterSeconds": int(reset_after) if type(reset_after) in (int, float) and math.isfinite(reset_after) else None,
+                            "windowSeconds": int(win["limit_window_seconds"]) if type(win.get("limit_window_seconds")) in (int, float) else None,
+                            "pool": "chatgpt",
+                        })
+
+                    sources = [
+                        ("", "rate_limit", usage_payload.get("rate_limit")),
+                        ("次级", "secondary_rate_limit", usage_payload.get("secondary_rate_limit")),
+                        ("审查", "code_review_rate_limit", usage_payload.get("code_review_rate_limit")),
+                    ]
+                    extra = usage_payload.get("additional_rate_limits")
+                    if isinstance(extra, list):
+                        for idx, entry in enumerate(extra):
+                            if isinstance(entry, dict):
+                                tag = str(entry.get("limit_name") or f"附加{idx + 1}").strip()
+                                sources.append((tag + " ", f"additional_{idx}", entry.get("rate_limit") or entry))
+
+                    for prefix, key, bucket in sources:
+                        if not isinstance(bucket, dict):
+                            continue
+                        # OpenAI /wham/usage 真实结构：primary_window / secondary_window 嵌套在 rate_limit 内
+                        matched_nested = False
+                        for wkey, wprefix in (("primary_window", prefix), ("secondary_window", prefix)):
+                            win = bucket.get(wkey)
+                            if isinstance(win, dict) and win.get("used_percent") is not None:
+                                matched_nested = True
+                                add_window(f"{key}.{wkey}", _window_label(wprefix, win.get("limit_window_seconds")), win)
+                        if not matched_nested and bucket.get("used_percent") is not None:
+                            add_window(key, _window_label(prefix, bucket.get("limit_window_seconds")), bucket)
+                    return items
+
+                balances = []
+                for row in selected:
+                    try:
+                        value = await self.chatgpt.usage(row["id"], proxy=self.chatgpt.resolve_proxy(
+                            next((a.proxy for a in self.pool.settings.accounts if a.id == row["id"]), None)))
+                        packages = _extract_chatgpt_packages(value)
+                        rl = value.get("rate_limit") if isinstance(value.get("rate_limit"), dict) else {}
+                        balances.append({
+                            "accountId": row["id"],
+                            "balance": {
+                                "total": len(packages),
+                                "packages": packages,
+                                "planType": value.get("plan_type") or "",
+                                "allowed": rl.get("allowed"),
+                                "limitReached": rl.get("limit_reached"),
+                            } if packages else None,
+                        })
+                    except ChatGPTFailure as exc:
                         balances.append({"accountId": row["id"], "balance": None, "error": str(exc)})
                 return {"accounts": balances}
             # 12 家的余额由插件查询：token 在 `~/.dsh/.credentials.yaml`，各家的
@@ -1386,6 +1518,8 @@ class WebManager:
             if provider == "gemini_api":
                 raise ValueError(unsupported(provider, "积分领取",
                                              "官方 API Key 按 RPM/TPM 限流，没有签到积分"))
+            if provider not in _PLUGIN_CLAIM:
+                raise ValueError(unsupported(provider, "积分领取", "插件后端没有签到接口"))
             # 领取/签到同样交给插件：预检、幂等处理、设备指纹轮换都在那边。
             # 没有实现的渠道由 pack.js 自己给出具体原因（例如「后端没有签到
             # 接口」），比网关编一句「尚未接入」准确。
@@ -1408,6 +1542,8 @@ class WebManager:
                 # antigravity 有自己的 Python OAuth（凭据落在 .gateway-auth/，
                 # 由本进程直接使用），不走桥。
                 return await self.ag.begin(base)
+            if provider == "chatgpt":
+                return await self.chatgpt.begin(base, self.save_chatgpt_account)
             if provider == "gemini_api":
                 # 官方 API Key 没有可跳转的登录页（Google 不会为一个 API Key
                 # 发起浏览器授权）。这里返回导入窗口而不是一句「不支持」：
@@ -1452,6 +1588,8 @@ class WebManager:
         if method == "login.poll":
             if account_id in self.ag.pending:
                 return await self.ag.poll(account_id)
+            if account_id in self.chatgpt.pending:
+                return await self.chatgpt.poll(account_id)
             if account_id in self.bridged:
                 entry = self.bridged[account_id]
                 if entry["expires"] <= time.monotonic():
@@ -1526,6 +1664,9 @@ class WebManager:
                 # 把账号可用的模型表对齐上游。密钥被撤销时这里会明确报错并停用。
                 await self.protection.before_send()
                 await self.refresh_gemini_account(account_id)
+            elif target["driver"] == "chatgpt":
+                await self.protection.before_send()
+                await self.refresh_chatgpt_account(account_id)
             return {"ok": True}
         if method == "model.clearDead":
             # 页面在 model.dead === true 时把开关渲染成「恢复」。本机网关的模型表
@@ -1786,21 +1927,26 @@ async def rpc(body: RPCInput, request: Request):
 @router.get("/oauth-callback", include_in_schema=False)
 async def oauth_callback(request: Request):
     params = getattr(request.state, "oauth_callback_params", {})
+    chatgpt = request.app.state.web.chatgpt
     try:
         with anyio.CancelScope(shield=True):
             with anyio.fail_after(100):
-                warning = await request.app.state.web.ag.complete(
-                    params, request.app.state.web.save_oauth_account)
-        message = "Google 授权已保存，账号已加入本机号池。"
-        if warning:
-            message += " 模型或配额暂未就绪：" + warning
+                if params.get("state") in chatgpt.states:
+                    warning = await chatgpt.complete(params, request.app.state.web.save_chatgpt_account)
+                    message = "ChatGPT 授权已保存，账号已加入本机号池。"
+                else:
+                    warning = await request.app.state.web.ag.complete(
+                        params, request.app.state.web.save_oauth_account)
+                    message = "Google 授权已保存，账号已加入本机号池。"
+                    if warning:
+                        message += " 模型或配额暂未就绪：" + warning
         status = 200
-    except OAuthFailure as exc:
+    except (OAuthFailure, ChatGPTFailure) as exc:
         message, status = str(exc), 400
     except TimeoutError:
         message, status = "授权处理超时，请回到管理页重新尝试。", 504
-    html = "<!doctype html><html lang='zh-CN'><meta charset='utf-8'><title>Antigravity 授权</title>" \
-        "<body><h2>Antigravity 授权</h2><p>" + escape(message) + \
+    html = "<!doctype html><html lang='zh-CN'><meta charset='utf-8'><title>账号授权</title>" \
+        "<body><h2>账号授权</h2><p>" + escape(message) + \
         "</p><p>可以关闭此窗口，返回本机管理页查看账号。</p></body></html>"
     return HTMLResponse(html, status_code=status, headers={
         "Cache-Control": "no-store", "Referrer-Policy": "no-referrer",

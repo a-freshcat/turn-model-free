@@ -27,10 +27,10 @@ class Account(BaseModel):
     # 混用会让本机密钥账号被当成插件账号去登网页。
     channel: Literal["codearts", "buddy", "workbuddy", "lobsterai", "qoder", "qodercn",
                      "trae", "cline", "loomy", "raccoon", "minimax", "zcode", "antigravity",
-                     "gemini_api"] = "buddy"
+                     "gemini_api", "chatgpt"] = "buddy"
     nickname: str = Field(default="", max_length=64)
-    driver: Literal["openai", "demo", "antigravity", "gemini"] = "openai"
-    credential_id: str | None = Field(default=None, pattern=r"^ag-[a-f0-9]{24}$")
+    driver: Literal["openai", "demo", "antigravity", "gemini", "chatgpt"] = "openai"
+    credential_id: str | None = Field(default=None, pattern=r"^(?:ag|cg)-[a-f0-9]{24}$")
     endpoint: str | None = None
     models: dict[str, str] = Field(default_factory=dict)
     disabled_models: list[str] = Field(default_factory=list)
@@ -56,16 +56,12 @@ class Account(BaseModel):
     # （页面本来就有网络往返），却足以让请求间隔不再是一条直线。
     # 显式写 0 仍然可以关掉（比如要做延迟基准测试）。
     jitter_ms: int = Field(default=300, ge=0, le=5000)
-    # 每账号两次**真正发出上游请求**之间的最小间隔（毫秒）。
+    # 同一账号两次上游请求之间的最小间隔。默认 0 = 关闭。
     #
-    # 为什么需要它而 jitter_ms 不够：jitter 是 [0, span) 的随机延迟，均值 150ms，
-    # 对「60 秒内 5 次」这种数量级的限流窗口毫无作用 —— 它打散的是毫秒级指纹，
-    # 不是秒级速率。2026-11-12 的实测拿到了明确阈值：撞 429 时
-    # `rate_window.last_60s=5`、`median_gap_s=7.31`，而配额桶几乎没动
-    # （13.6% → 13.5%），说明拒绝的是**请求密度**而非配额。
-    #
-    # 默认 0 = 不启用，保持既有行为。设成 8000 表示同一账号最快 8 秒一次，
-    # 把「60 秒 5 次」压到 60 秒 7 次的上限之内还有余量。
+    # 与 jitter 的分工：jitter 打散毫秒级指纹，这里压住秒级速率上限。
+    # 但实测（30 次请求、间隔压到 0.5s 全部 200）表明上游并不是按请求密度
+    # 限流，所以默认关掉：它为不存在的阈值付延迟，还会与 429 退避叠加
+    # （客户端每次重试再叠一个间隔）。需要时按账号显式开启。
     min_interval_ms: int = Field(default=0, ge=0, le=600000)
 
     @field_validator("channel", mode="before")
@@ -122,6 +118,11 @@ class Account(BaseModel):
                         or url.username is not None or url.password is not None or url.fragment
                         or any(ord(c) <= 32 or ord(c) == 127 for c in self.endpoint)):
                     raise ValueError("endpoint must be a full HTTPS base URL")
+        elif self.driver == "chatgpt":
+            if (self.channel != "chatgpt" or not self.credential_id or self.endpoint is not None
+                    or any(getattr(self, name) is not None for name in
+                           ("token", "cookie", "token_env", "cookie_env"))):
+                raise ValueError("ChatGPT accounts require a local OAuth credential reference")
         elif self.driver == "demo":
             if self.endpoint is not None or self.token is not None or self.cookie is not None:
                 raise ValueError("demo accounts do not accept endpoints or credentials")
@@ -213,23 +214,107 @@ class Settings(BaseModel):
         return self
 
 
+class ConfigError(RuntimeError):
+    """账号配置永久无效（格式错误、字段校验失败或文件不可读），启动链路不应自动重试。"""
+
+
+_ALLOWED_ERROR_FIELDS = {
+    "accounts", "id", "channel", "nickname", "driver", "credential_id", "endpoint",
+    "models", "disabled_models", "token", "token_env", "cookie", "cookie_env",
+    "user_agent", "device_headers", "status", "fail_count", "max_concurrency",
+    "tencent_prompt_level", "cooldown_seconds", "max_retries", "proxy",
+    "jitter_ms", "min_interval_ms", "pool_wait_seconds",
+    "first_output_timeout_seconds", "stream_timeout_seconds",
+    "network_cooldown_seconds", "network_cooldown_max_seconds",
+}
+
+_SENSITIVE_ERROR_FIELDS = {
+    "token", "cookie", "device_headers", "authorization", "api_key", "key", "secret", "password",
+}
+
+_MESSAGE_FIELD_HINTS = (
+    ("endpoint ", "endpoint"),
+    ("proxy ", "proxy"),
+    ("model mappings", "models"),
+    ("disabled models", "disabled_models"),
+    ("device header", "device_headers"),
+    ("configure either token", "token"),
+    ("configure either cookie", "cookie"),
+    ("referenced by token_env", "token_env"),
+    ("referenced by cookie_env", "cookie_env"),
+    ("oauth credential reference", "credential_id"),
+)
+
+_SECRET_VALUE_PATTERNS = (
+    re.compile(r"(?i)\b(bearer\s+)[A-Za-z0-9._~+/=-]{6,}"),
+    re.compile(r"(?i)\b(sk-[A-Za-z0-9_-]{8,}|ya29\.[A-Za-z0-9._-]{8,}|AIza[0-9A-Za-z_-]{10,}|ghp_[A-Za-z0-9]{10,}|1//[A-Za-z0-9._-]{8,})"),
+    re.compile(r"(?i)([a-z][a-z0-9+.-]*://)([^/\s:@]+):([^/\s@]+)@"),
+    re.compile(r"(?i)\b((?:token|cookie|api[_-]?key|secret|password)\s*[=:]\s*)(\S+)"),
+)
+
+
+def _format_error_path(loc: tuple, reason: str) -> str:
+    parts = [
+        str(part) if isinstance(part, int) or part in _ALLOWED_ERROR_FIELDS else "<field>"
+        for part in loc
+    ]
+    # Account.@model_validator 抛出的错误 loc 落在 accounts.<idx> 上；按确定性文案补回具体字段名。
+    if len(parts) == 2 and parts[0] == "accounts" and parts[1].isdigit():
+        lowered = reason.lower()
+        for prefix, field_name in _MESSAGE_FIELD_HINTS:
+            if prefix in lowered:
+                parts.append(field_name)
+                break
+    return ".".join(parts) if parts else "<root>"
+
+
+def _sanitize_error_reason(err: dict) -> str:
+    err_type = str(err.get("type") or "")
+    raw_msg = str(err.get("msg") or "invalid value").strip()
+    if raw_msg.startswith("Value error, "):
+        raw_msg = raw_msg[len("Value error, "):].strip()
+
+    if err_type == "json_invalid":
+        # 绝不把原始 JSON 文本拼进报错，避免附带 token/cookie。
+        match = re.search(r"at line (\d+) column (\d+)", raw_msg)
+        if match:
+            return f"invalid JSON syntax at line {match.group(1)}, column {match.group(2)}"
+        return "invalid JSON syntax"
+
+    loc_lower = {str(part).lower() for part in err.get("loc") or ()}
+    sanitized = raw_msg
+    for pattern in _SECRET_VALUE_PATTERNS:
+        if pattern.groups >= 3:
+            sanitized = pattern.sub(r"\1<redacted>@", sanitized)
+        elif pattern.groups == 2:
+            sanitized = pattern.sub(r"\1<redacted>", sanitized)
+        else:
+            sanitized = pattern.sub("<redacted>", sanitized)
+
+    # 敏感字段的 Pydantic 底层异常若带出了引号内原始值，统一收敛成安全提示。
+    if loc_lower & _SENSITIVE_ERROR_FIELDS:
+        if any(quote in sanitized for quote in ("'", '"')) and "must be" not in sanitized.lower():
+            return "invalid sensitive field value"
+    return sanitized or "invalid value"
+
+
+def format_validation_errors(exc: ValidationError) -> str:
+    """将 Pydantic ValidationError 格式化为「字段路径: 原因」，同时保证不泄露敏感凭据。"""
+    entries: list[str] = []
+    for err in exc.errors(include_input=False, include_context=False, include_url=False):
+        reason = _sanitize_error_reason(err)
+        path = _format_error_path(tuple(err.get("loc") or ()), reason)
+        entries.append(f"{path}: {reason}")
+    return "; ".join(entries) if entries else "<root>: invalid configuration"
+
+
 def load_settings() -> Settings:
     path = Path(os.environ.get("GATEWAY_ACCOUNTS", str(ROOT / "accounts.json")))
     try:
         return Settings.model_validate_json(path.read_text(encoding="utf-8-sig"))
     except ValidationError as exc:
-        # 不输出 Pydantic 的原始 input 或可能由 URL 解析异常带出的文本。
-        problems = ", ".join(
-            ".".join(str(part) if isinstance(part, int) or part in {
-                "accounts", "id", "driver", "endpoint", "models", "token", "token_env",
-                "cookie", "cookie_env", "user_agent", "device_headers", "status", "fail_count",
-                "max_concurrency", "tencent_prompt_level", "cooldown_seconds", "max_retries",
-                "proxy", "jitter_ms", "min_interval_ms",
-                "pool_wait_seconds", "first_output_timeout_seconds", "stream_timeout_seconds",
-                "network_cooldown_seconds", "network_cooldown_max_seconds",
-            } else "<field>" for part in err["loc"]) or "<root>"
-            for err in exc.errors(include_input=False, include_context=False, include_url=False)
-        )
-        raise RuntimeError(f"Invalid accounts configuration ({problems})") from None
+        # 展示清晰字段路径与具体校验原因，同时严格隐藏敏感输入值。
+        problems = format_validation_errors(exc)
+        raise ConfigError(f"Invalid accounts configuration ({problems})") from None
     except (OSError, UnicodeError):
-        raise RuntimeError("Cannot read accounts file; check GATEWAY_ACCOUNTS") from None
+        raise ConfigError("Cannot read accounts file; check GATEWAY_ACCOUNTS") from None

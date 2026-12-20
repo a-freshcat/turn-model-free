@@ -36,6 +36,10 @@ class ProtectionBlocked(Exception):
                         else '模型调用已暂停。请在管理页复制诊断信息，发给 AI 或维护者排查后再恢复。')
         if code == 'codearts_paused':
             self.message = 'CodeArts 连续被上游拒绝，已暂停该渠道。请在管理页核对后恢复。'
+        elif code == 'buddy_paused':
+            self.message = 'Buddy 上游拒绝了调用渠道，已暂停 Buddy。请在管理页核对后恢复。'
+        if code == "gateway_updating":
+            self.message = "桌面端正在升级重启，请稍后重试。"
         super().__init__(self.message)
 
     def response(self):
@@ -58,10 +62,16 @@ class DispatchProtection:
         self.per_minute = per_minute or _limit('GATEWAY_MAX_DISPATCH_PER_MINUTE', 60, 600)
         self.lock = anyio.Lock()
         self.active = {}
+        self.restarting = False
         self.starts, self.failures = deque(), deque()
         self.network_failures = deque()
         self.codearts_failures = deque()
         self.codearts_paused = False
+        self.buddy_paused = False
+        # 与 codearts_http_403 对称的失败计数：原实现单次 11128 就置
+        # buddy_paused=True，一旦提示词清洗漏了某段文本，第一次真实会话
+        # 就会把 Buddy 锁死。
+        self.buddy_failures = deque()
         self.last_issue_at = 0
         self.paused, self.reason, self.occurred_at, self.http_status = False, '', 0, None
         self.persisted = True
@@ -70,9 +80,14 @@ class DispatchProtection:
             if not isinstance(state, dict) or type(state.get('paused')) is not bool:
                 raise ValueError('invalid state')
             self.paused = state['paused']
-            self.codearts_paused = state.get('codearts_paused', False)
-            if type(self.codearts_paused) is not bool:
+            codearts_paused = state.get('codearts_paused', False)
+            if type(codearts_paused) is not bool:
                 raise ValueError('invalid CodeArts protection state')
+            self.codearts_paused = codearts_paused
+            buddy_paused = state.get('buddy_paused', False)
+            if type(buddy_paused) is not bool:
+                raise ValueError('invalid Buddy protection state')
+            self.buddy_paused = buddy_paused
             # 未暂停时 `reason` 本来就该是空串：把它归一成 'state_unreadable' 会让
             # 页面显示「保护状态文件无法读取」，而文件其实好好的。只有真暂停时
             # 才需要一个可读原因。
@@ -89,8 +104,17 @@ class DispatchProtection:
             self.persisted = False
 
     def check(self):
+        if self.restarting:
+            raise ProtectionBlocked('gateway_updating')
         if self.paused:
             raise ProtectionBlocked()
+
+    async def begin_restart(self):
+        async with self.lock:
+            if self.active or self.restarting:
+                return False
+            self.restarting = True
+            return True
 
     async def admit(self):
         async with self.lock:
@@ -111,6 +135,8 @@ class DispatchProtection:
             self.check()
             if provider == 'codearts' and self.codearts_paused:
                 raise ProtectionBlocked('codearts_paused', 403)
+            if provider == 'buddy' and self.buddy_paused:
+                raise ProtectionBlocked('buddy_paused', 403)
             now = time.monotonic()
             while self.starts and self.starts[0] <= now - 60:
                 self.starts.popleft()
@@ -125,7 +151,8 @@ class DispatchProtection:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             fd, temporary = tempfile.mkstemp(prefix='.protection-', suffix='.tmp', dir=self.path.parent)
             with os.fdopen(fd, 'w', encoding='utf-8') as stream:
-                json.dump({'paused': self.paused, 'codearts_paused': self.codearts_paused, 'reason': self.reason,
+                json.dump({'paused': self.paused, 'codearts_paused': self.codearts_paused,
+                           'buddy_paused': self.buddy_paused, 'reason': self.reason,
                            'occurred_at': self.occurred_at, 'http_status': self.http_status}, stream)
                 stream.flush()
                 os.fsync(stream.fileno())
@@ -159,8 +186,10 @@ class DispatchProtection:
             self.occurred_at = time.time()
             self.failures.clear()
             self.network_failures.clear()
-            self.codearts_paused = False
             self.codearts_failures.clear()
+            self.codearts_paused = False
+            self.buddy_paused = False
+            self.buddy_failures.clear()
             self.last_issue_at = 0
             self._save()
             if not self.persisted:
@@ -168,6 +197,24 @@ class DispatchProtection:
                 raise ProtectionBlocked()
 
     async def observe_failure(self, reason):
+        if reason == 'buddy_channel_11128':
+            # 原实现单次即暂停，第一次被拒就把 Buddy 锁死。上游的渠道校验
+            # 会因 system prompt 里某段文本（`@` + path 语义词）而触发，
+            # 探活请求太干净所以能过、真实会话必被拒。
+            # 这里与 codearts_http_403 对齐：60 秒内 3 次才暂停，只锁本渠道。
+            should_pause = False
+            async with self.lock:
+                now = time.monotonic()
+                while self.buddy_failures and self.buddy_failures[0] <= now - 60:
+                    self.buddy_failures.popleft()
+                self.buddy_failures.append(now)
+                self.last_issue_at = time.time()
+                if not self.buddy_paused:
+                    self.buddy_paused = True
+                    should_pause = True
+            if should_pause:
+                await self.pause('channel_verification', 403)
+            return
         if reason == 'codearts_http_403':
             async with self.lock:
                 now = time.monotonic()
@@ -201,18 +248,8 @@ class DispatchProtection:
         # Native drivers namespace HTTP failures; keep the same stop policy.
         if reason.startswith('antigravity_http_'):
             reason = reason.removeprefix('antigravity_')
-        if reason in ('account_restricted', 'http_401'):
-            await self.pause('upstream_rejected', 401 if reason == 'http_401' else 403)
-        elif reason == 'http_403':
-            async with self.lock:
-                now = time.monotonic()
-                while self.failures and self.failures[0] <= now - 60:
-                    self.failures.popleft()
-                self.failures.append(now)
-                self.last_issue_at = time.time()
-                stop = len(self.failures) >= 3
-            if stop:
-                await self.pause('upstream_rejected', 403)
+        if reason in ('http_401', 'http_403', 'account_restricted'):
+            await self.pause('upstream_rejected', int(reason[5:]) if reason.startswith('http_') else None)
         elif reason in ('http_429',):
             await self.pause('rate_limited', 429)
         elif reason == 'channel_11128':
@@ -236,15 +273,20 @@ class DispatchProtection:
                 self.network_failures.popleft()
             while self.codearts_failures and self.codearts_failures[0] <= time.monotonic() - 60:
                 self.codearts_failures.popleft()
+            while self.buddy_failures and self.buddy_failures[0] <= time.monotonic() - 60:
+                self.buddy_failures.popleft()
             return {'paused': self.paused, 'reason': self.reason,
                 'codearts_paused': self.codearts_paused, 'recent_codearts_failure_count': len(self.codearts_failures),
+                'buddy_paused': self.buddy_paused,
+                'recent_buddy_failure_count': len(self.buddy_failures),
                 'message': MESSAGES.get(self.reason, '模型调用保护已启用。'),
                 'occurred_at': self.occurred_at, 'http_status': self.http_status,
                 'active_requests': len(self.active), 'max_active_requests': self.concurrency,
                 'max_dispatch_per_minute': self.per_minute, 'persisted': self.persisted,
                 'recent_failure_count': len(self.failures),
                 'recent_network_failure_count': len(self.network_failures),
-                'last_issue_at': self.last_issue_at if self.failures or self.network_failures or self.codearts_failures else 0,
+                'last_issue_at': self.last_issue_at if (self.failures or self.network_failures
+                    or self.codearts_failures or self.buddy_failures) else 0,
                 'help': '暂停后请复制诊断信息，发给 AI 或维护者排查。请勿粘贴账号配置、Cookie 或令牌。'}
 
 
@@ -305,44 +347,69 @@ class ProtectionMiddleware:
                 await guard.release(token)
 
 
-async def observe_error_value(guard, raw):
-    """Inspect explicit error objects only. A model mentioning a code is not an error."""
+async def observe_error_value(guard, raw, *, provider=None, http_status=200, observe_other=True):
+    """Observe structured failures; return the category used by the gateway."""
     try:
         value = json.loads(raw)
     except (ValueError, UnicodeError, RecursionError):
-        return
-    if not isinstance(value, dict) or 'choices' in value:
-        return
-    error = value.get('error')
+        value = None
+    if isinstance(value, dict) and 'choices' in value and provider not in ('buddy', 'codearts'):
+        return None
+    error = value.get('error') if isinstance(value, dict) else None
+    has_error = isinstance(error, dict)
     if not isinstance(error, dict):
-        if value.get('code') not in (11128, '11128', 11140, '11140', 401, 403, 429):
-            return
-        error = value
+        if isinstance(value, dict) and 'choices' not in value and value.get('code') in (
+                11128, '11128', 11140, '11140', 401, 403, 429):
+            error = value
+        else:
+            error = {}
     code = error.get('code')
     if type(code) not in (str, int):
         code = None
-    reason = {11128:'channel_11128', '11128':'channel_11128',
-              11140:'account_restricted', '11140':'account_restricted',
-              401:'http_401',403:'http_403',429:'http_429',
-              '401':'http_401','403':'http_403','429':'http_429'}.get(code, 'upstream_error')
-    await guard.observe_failure(reason)
+    reason = {11128: 'channel_11128', '11128': 'channel_11128',
+              11140: 'account_restricted', '11140': 'account_restricted',
+              401: 'http_401', 403: 'http_403', 429: 'http_429',
+              '401': 'http_401', '403': 'http_403', '429': 'http_429'}.get(code)
+    if provider == 'codearts' and reason not in ('channel_11128', 'account_restricted'):
+        message = error.get('message')
+        if (http_status == 403 or reason == 'http_403' or error.get('status') in (403, '403')
+                or (isinstance(message, str) and re.match(r'^codearts: model request failed with HTTP 403(?:\s|$)', message))):
+            reason = 'codearts_http_403'
+    if provider == 'buddy' and reason != 'account_restricted':
+        message = error.get('message', error.get('msg'))
+        if reason == 'channel_11128' or (isinstance(message, str) and
+                re.search(r'\bunapproved channel\b|未授权(?:调用)?渠道|上游拒绝此调用渠道', message, re.I)):
+            reason = 'buddy_channel_11128'
+    if not observe_other and reason != 'buddy_channel_11128':
+        return None
+    if reason or (has_error and 'choices' not in value):
+        await guard.observe_failure(reason or 'upstream_error')
+    return reason
 
 
-class SSEEventBuffer:
-    """Keep each complete event intact across HTTP chunks."""
+class SSEProtectionObserver:
+    def __init__(self, guard, provider=None):
+        self.guard, self.pending = guard, bytearray()
+        self.provider = provider
 
-    def __init__(self):
-        self.pending = bytearray()
-
-    def feed(self, chunk):
+    async def feed(self, chunk):
         self.pending.extend(chunk)
+        frames = []
         while True:
             boundary = re.search(rb'\r\n\r\n|\n\n|\r\r', self.pending)
             if boundary is None:
-                return
+                if len(self.pending) > 1024 * 1024:
+                    self.pending.clear()
+                    await self.guard.pause('repeated_failures')
+                return frames, False
             event = bytes(self.pending[:boundary.start()])
             frame = bytes(self.pending[:boundary.end()])
             del self.pending[:boundary.end()]
             data = b'\n'.join(line[5:].lstrip(b' ') for line in event.splitlines()
                               if line.startswith(b'data:'))
-            yield frame, data
+            if data and data != b'[DONE]':
+                reason = await observe_error_value(self.guard, data, provider=self.provider)
+                if reason in ('codearts_http_403', 'buddy_channel_11128'):
+                    return frames, True
+            if self.provider in ('buddy', 'codearts'):
+                frames.append(frame)

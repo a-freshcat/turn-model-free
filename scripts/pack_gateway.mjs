@@ -12,7 +12,7 @@
 // 本脚本没有 RPC 语义，只有一个职责：把网关拉起来并保持进程存活。退出由父进程
 // （桥）负责——桥退出后这里 stdin 关闭，直接结束。
 import { pathToFileURL } from 'node:url'
-import { existsSync } from 'node:fs'
+import { existsSync, readFileSync, writeFileSync, renameSync, mkdirSync } from 'node:fs'
 import { homedir } from 'node:os'
 import path from 'node:path'
 import { dshRequire, findDshModules } from './dsh_modules.mjs'
@@ -26,6 +26,64 @@ const PORT = process.env.DSH_OPENAI_GATEWAY_PORT || '18326'
 function fail(message) {
   process.stderr.write(`pack_gateway: ${message}\n`)
   process.exit(1)
+}
+
+function yamlScalar(value) {
+  const text = String(value ?? '').trim()
+  if (text.startsWith("'") && text.endsWith("'")) return text.slice(1, -1).replace(/''/g, "'")
+  if (text.startsWith('"') && text.endsWith('"')) {
+    try { return JSON.parse(text) } catch { return text.slice(1, -1) }
+  }
+  return text
+}
+function yamlQuote(value) { return `'${String(value ?? '').replace(/'/g, "''")}'` }
+function yamlCredentialStore(file) {
+  const read = () => {
+    const raw = readFileSync(file, 'utf8')
+    const refs = new Map(); const lines = raw.split(/\r?\n/)
+    let inRefs = false
+    for (let i = 0; i < lines.length; i += 1) {
+      const line = lines[i]
+      if (/^refs:\s*$/.test(line)) { inRefs = true; continue }
+      if (inRefs && /^\S/.test(line)) break
+      if (!inRefs) continue
+      const match = line.match(/^\s{2}([A-Za-z0-9_]+):\s*(.*)$/)
+      if (!match) continue
+      const parts = [match[2]]
+      while (i + 1 < lines.length) {
+        const next = lines[i + 1]
+        if (/^\s{2}[A-Za-z0-9_]+:\s*/.test(next) || /^\S/.test(next)) break
+        i += 1
+        if (next.trim()) parts.push(next.trim())
+      }
+      refs.set(match[1], yamlScalar(parts.join(' ')))
+    }
+    return { raw, refs }
+  }
+  const write = (refs, original) => {
+    const lines = original.split(/\r?\n/)
+    const start = lines.findIndex(line => /^refs:\s*$/.test(line))
+    const block = ['refs:', ...[...refs.entries()].map(([key, value]) => `  ${key}: ${yamlQuote(value)}`)]
+    if (start < 0) {
+      writeFileSync(file, `${original.replace(/\s*$/, '')}\n${block.join('\n')}\n`, 'utf8')
+      return
+    }
+    let end = start + 1
+    while (end < lines.length && /^\s/.test(lines[end])) end += 1
+    const temp = `${file}.tmf-${process.pid}-${Date.now()}`
+    mkdirSync(path.dirname(file), { recursive: true })
+    writeFileSync(temp, [...lines.slice(0, start), ...block, ...lines.slice(end)].join('\n'), 'utf8')
+    renameSync(temp, file)
+  }
+  return {
+    async get(key) { return read().refs.get(String(key)) },
+    async set(key, value) { const { raw, refs } = read(); refs.set(String(key), String(value ?? '')); write(refs, raw) },
+    async delete(key) { const { raw, refs } = read(); refs.delete(String(key)); write(refs, raw) },
+    async unset(key) { return this.delete(key) },
+    async list() { return [...read().refs.keys()] },
+    async resolve(key) { const value = await this.get(key); return value === undefined ? undefined : { value, ref: String(key) } },
+    async describe(key) { const value = await this.get(key); return { configured: value !== undefined && value !== '', writable: true, ref: String(key) } },
+  }
 }
 
 async function main() {
@@ -93,7 +151,13 @@ async function main() {
     if (typeof service?.describe !== 'function') throw new Error('凭据服务未就绪')
     ctx.credentials = service
   } catch (error) {
-    fail(`凭据服务不可用：${error?.message ?? error}`)
+    try {
+      ctx.credentials = yamlCredentialStore(
+        process.env.DSH_CREDENTIALS_PATH || path.join(homedir(), '.dsh', '.credentials.yaml'))
+      await ctx.credentials.describe('__BRIDGE_PROBE__')
+    } catch (yamlError) {
+      fail(`凭据服务不可用：${yamlError?.message ?? error?.message ?? error}`)
+    }
   }
 
   // 附件服务：不收图就不影响对话，但缺了会让带图请求一律 400。
@@ -116,13 +180,20 @@ async function main() {
   await mod.apply(ctx, {})
   process.stderr.write(`pack_gateway: 已请求在 127.0.0.1:${PORT} 启动网关\n`)
 
-  // 保持存活。
-  //
-  // ⚠️ 不能靠 stdin 的 'close'/'end' 来退出：桥是用 `stdio: ['ignore', ...]`
-  // 拉起本进程的，stdin 一开始就是关闭状态，那个事件会**立刻**触发，于是网关
-  // 还没 bind 就退出了 —— 表现就是「ensure 报未就绪、18326 永远是 closed」。
-  // 生命周期交给父进程：桥在退出时 kill 这个子进程。
-  setInterval(() => {}, 1 << 30)
+  // 保持存活，同时挂一个低频父进程存活看门狗：若桥进程被强杀来不及调用
+  // killGatewayChild()，这里也能在数秒内自行退出，不留常驻孤儿占用端口与内存。
+  const parentPid = Number(process.env.TMF_BRIDGE_PARENT_PID || 0)
+  if (Number.isInteger(parentPid) && parentPid > 0) {
+    setInterval(() => {
+      try {
+        process.kill(parentPid, 0)
+      } catch (error) {
+        if (error && error.code === 'ESRCH') process.exit(0)
+      }
+    }, 15_000)
+  } else {
+    setInterval(() => {}, 1 << 30)
+  }
   if (process.stdin.isTTY === false) {
     // 有 stdin 管道时也只是忽略，不作为退出信号。
     try {

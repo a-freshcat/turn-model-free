@@ -559,6 +559,34 @@ class ChatRoutingTests(unittest.IsolatedAsyncioTestCase):
         await self.upstream.aclose()
         self.temp.cleanup()
 
+    async def test_read_error_does_not_replay_chat_or_report_missing_listener(self):
+        from unittest.mock import AsyncMock, patch
+
+        bridge = AsyncMock()
+        self.web.plugin = PluginGateway(port=18326, key="test", bridge=bridge)
+        with patch.object(httpx.AsyncClient, "send", side_effect=httpx.ReadError("reset")) as send:
+            with self.assertRaises(PluginGatewayError) as raised:
+                await self.web.plugin.chat({"messages": []}, stream=True)
+        send.assert_awaited_once()
+        bridge.call.assert_not_awaited()
+        self.assertIn("ReadError", str(raised.exception))
+        self.assertIn("字节", str(raised.exception))
+        self.assertNotIn("启动失败", str(raised.exception))
+
+    async def test_plugin_413_does_not_count_as_transport_failure(self):
+        from unittest.mock import AsyncMock, patch
+
+        self.web.plugin = _FakePlugin(["codearts/GLM-5.2"])
+        self.web.plugin.chat = AsyncMock(return_value=httpx.Response(413))
+        with patch.object(self.web.protection, "observe_failure") as failure:
+            response = await self.client.post(
+                "/v1/chat/completions",
+                json={"model": "codearts/GLM-5.2", "messages": [{"role": "user", "content": "hi"}]},
+                headers={"Authorization": "Bearer chat-test-key"})
+        self.assertEqual(response.status_code, 413)
+        self.assertEqual(response.json()["error"]["code"], "request_too_large")
+        failure.assert_not_called()
+
     async def test_unknown_plugin_model_is_404(self):
         self.web.plugin = _FakePlugin(["codearts/GLM-5.2"])
         response = await self.client.post(

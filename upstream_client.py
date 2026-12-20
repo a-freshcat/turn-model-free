@@ -261,12 +261,15 @@ class UpstreamClient:
         self.transport_factory = transport_factory
         self.clients: dict[str, httpx.AsyncClient] = {}
         self.antigravity = None
+        self.chatgpt = None
 
     async def aclose(self) -> None:
         for client in self.clients.values():
             await client.aclose()
         if self.antigravity is not None:
             await self.antigravity.aclose()
+        if self.chatgpt is not None:
+            await self.chatgpt.aclose()
 
     def _client(self, account: Account) -> httpx.AsyncClient:
         # Cookie jar 与连接池均按账号隔离。禁止跳转，避免凭据被转发到其他域。
@@ -311,6 +314,13 @@ class UpstreamClient:
             return await send_gemini(signatures, self._client(account), account,
                                      messages, stream, model=model, options=options,
                                      lifetime=lifetime)
+        if account.driver == "chatgpt":
+            from chatgpt_driver import send_chatgpt
+            if self.chatgpt is None:
+                raise UpstreamFailure("chatgpt_auth_not_initialized")
+            return await send_chatgpt(self.chatgpt, self._client(account), account,
+                                      messages, stream, model=model, options=options,
+                                      lifetime=lifetime)
         client = self._client(account)
         headers = {
             **account.device_headers, "User-Agent": account.user_agent or "local-chat-gateway/1",

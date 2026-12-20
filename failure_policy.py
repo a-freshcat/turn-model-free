@@ -30,7 +30,7 @@ TRANSIENT_FAILURES = frozenset({
     'antigravity_http_429',
     'plugin_transport', 'plugin_stream_transport',
     'first_output_timeout', 'completion_timeout', 'stream_timeout', 'test_timeout',
-    'http_408', 'http_500', 'http_502', 'http_503', 'http_504', 'http_5xx_transient',
+    'http_408', 'http_500', 'http_502', 'http_503', 'http_504',
 })
 
 

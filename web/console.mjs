@@ -31,6 +31,7 @@ const CHANNELS = {
   // 本机渠道：官方 Generative Language API Key，凭据与出站都在本进程。
   // 和插件里的 `gemini`（网页 Cookie 逆向）不是同一条链路，凭据也不通用。
   gemini_api:  { label: 'Gemini API Key', icon: 'gemini.png', note: '官方', hint: 'Google Generative Language · x-goog-api-key · 无签到、无积分包' },
+  chatgpt:     { label: 'ChatGPT', icon: 'chatgpt.png', note: '订阅', hint: 'ChatGPT/Codex OAuth · 独立设备指纹与会话' },
   codearts:    { label: '华为 CodeArts', icon: 'codearts.png', hint: '华为云 · CodeArts' },
   buddy:       { label: '腾讯 WorkBuddy', icon: 'buddy.png', note: '国内', hint: '腾讯 · copilot.tencent.com（CodeBuddy 同一端点，国内版账号）' },
   workbuddy:   { label: 'WorkBuddy', icon: 'workbuddy.png', note: '国际', hint: '腾讯 · workbuddy.ai（国际版端点，独立账号与积分体系）' },
@@ -371,12 +372,68 @@ function renderRoster() {
     const state = stateOf(account)
     const enabled = account.enabled !== false
     const isLocal = account.driver === 'antigravity'
+    const isChatGPT = account.driver === 'chatgpt'
     // 官方 API Key：本机直连、没有配额目录。单独一个分支，因为它既不是
     // 「三个 OAuth 池」也不是「插件积分包」——两者的进度条都对它没有意义。
     const isApiKey = account.driver === 'gemini'
 
     let pools
-    if (isApiKey) {
+    if (isChatGPT) {
+      const count = Number.isFinite(account.modelCount) ? account.modelCount : (account.models || []).length
+      const pkgs = Array.isArray(account.balance?.packages) ? account.balance.packages : []
+      const lines = []
+      if (pkgs.length) {
+        for (const pkg of pkgs) {
+          const rem = typeof pkg.remaining === 'number' && Number.isFinite(pkg.remaining) ? pkg.remaining : null
+          const cls = barClass(rem)
+          const width = rem === null ? 0 : Math.max(0, Math.min(100, rem))
+          const label = pkg.label || pkg.name || '额度'
+          const resetSec = Number(pkg.resetAt || pkg.resetTime || 0)
+          const resetHint = resetSec > 0
+            ? `${label}：剩余 ${fmtPct(rem)} · 重置 ${fmtClock(resetSec)}（${fmtCountdown(resetSec * 1000 - Date.now())}）`
+            : `${label}：剩余 ${fmtPct(rem)}`
+          lines.push(`<div class="pool" title="${esc(resetHint)}">
+            <span class="pool-name">${esc(label)}</span>
+            <div class="${rem === null ? 'track none' : 'track'}"><div class="fill ${cls}" style="width:${width}%"></div></div>
+            <span class="pool-pct${rem === null ? ' none' : (cls === 'low' ? ' low' : '')}">${fmtPct(rem)}</span>
+          </div>`)
+          if (resetSec > 0) {
+            const leftMs = resetSec * 1000 - Date.now()
+            lines.push(`<div class="pool note-line">
+              <span class="pool-name">重置</span>
+              <span class="note-text muted">${esc(fmtClock(resetSec))}（${esc(fmtCountdown(leftMs))}）</span>
+            </div>`)
+          }
+        }
+        if (account.balanceAt) {
+          lines.push(`<div class="pool note-line">
+            <span class="pool-name">读数</span>
+            <span class="note-text muted">${esc(clockText(account.balanceAt))}</span>
+          </div>`)
+        }
+      } else {
+        lines.push(`<div class="pool">
+          <span class="pool-name">额度</span>
+          <div class="track none"><div class="fill" style="width:0%"></div></div>
+          <span class="pool-pct none">无读数</span>
+        </div>`)
+        if (account.balanceError) {
+          lines.push(`<div class="pool note-line">
+            <span class="pool-name">原因</span>
+            <span class="note-text bad" title="${esc(account.balanceError)}">${esc(account.balanceError)}</span>
+          </div>`)
+        }
+      }
+      lines.push(`<div class="pool note-line">
+        <span class="pool-name">模型</span>
+        <span class="note-text">${count} 个可选</span>
+      </div>`)
+      lines.push(`<div class="pool note-line">
+        <span class="pool-name">设备</span>
+        <span class="note-text muted" title="每个 ChatGPT 账号使用独立的 Codex installation id、Cookie jar 与连接池">独立 Codex 会话</span>
+      </div>`)
+      pools = lines.join('')
+    } else if (isApiKey) {
       const count = Number.isFinite(account.modelCount) ? account.modelCount : (account.models || []).length
       pools = [
         `<div class="pool note-line">
@@ -894,18 +951,30 @@ function renderStatus() {
   label.textContent = `运行中 · ${(model.api_base || '').replace(/\/v1$/, '').replace(/^https?:\/\//, '') || '127.0.0.1:8199'} · ${bits.join(' · ')}`
 }
 
+function renderActiveView(view = currentView) {
+  if (view === 'pool') {
+    renderKpi()
+    renderRoster()
+    renderResetStrip()
+  } else if (view === 'channels') {
+    renderChannels()
+  } else if (view === 'models') {
+    renderModels()
+  } else if (view === 'guard') {
+    renderGuard()
+  } else if (view === 'settings') {
+    renderSettings()
+  } else if (view === 'launcher') {
+    renderLauncher()
+  }
+}
+
 function renderAll() {
-  renderKpi()
-  renderRoster()
-  renderResetStrip()
+  // 仅重绘常驻外框 + 当前可见视图，避免每 15 秒销毁重建所有隐藏页签的 DOM。
   renderSide()
-  renderChannels()
-  renderModels()
-  renderGuard()
-  renderSettings()
-  renderLauncher()
   renderStatus()
   renderHeadNote()
+  renderActiveView(currentView)
 }
 
 /**
@@ -933,7 +1002,7 @@ function switchView(view) {
   document.querySelectorAll('.view').forEach(section => {
     section.hidden = section.id !== `view-${view}`
   })
-  if (view === 'pool') renderResetStrip()
+  renderActiveView(view)
 }
 
 document.querySelectorAll('.rail-item').forEach(item => {
@@ -1044,6 +1113,12 @@ async function handleAction(id, act, row) {
         await load({ cold: true, credits: 'skip' })
         const count = (model.accounts.find(item => item.id === id)?.models || []).length
         window.alert(`${account.name || id}\n已重新读取官方模型目录，可对话模型 ${count} 个。`)
+      } else if (account.driver === 'chatgpt') {
+        await rpc('account.refresh', { accountId: id })
+        await load({ cold: true, credits: 'force' })
+        const updated = model.accounts.find(item => item.id === id)
+        const count = Number.isFinite(updated?.modelCount) ? updated.modelCount : (updated?.models || []).length
+        window.alert(`${account.name || id}\n已重新读取 ChatGPT 模型目录与额度，当前可选模型 ${count} 个。`)
       } else {
         // 插件账号的令牌续期是插件自己的事，交给 account.refresh。
         // 用户点了「刷新」就是要看这个账号的当前读数，所以这一行的积分强制重查。
@@ -1073,15 +1148,16 @@ async function handleAction(id, act, row) {
   }
 
   if (act === 'models') {
-    if (account.driver !== 'antigravity' && account.driver !== 'gemini') {
-      // 插件账号的模型表在插件里；用该渠道的模型清单并标注来源
+    if (account.driver !== 'antigravity') {
+      // 插件账号及本机 ChatGPT / Gemini API 账号不在 /ui/quota 的逐模型目录里，
+      // 统一从 model.list 读取该渠道当前完整可选模型清单。
       const reply = await rpc('model.list', { provider: account.provider }).catch(() => null)
       const names = (reply?.value?.models || []).map(item => item.id).sort()
       if (!reply || reply.error) {
-        window.alert(`${account.name || id}\n未能读取该渠道的模型清单：${reply?.error?.message || '插件未响应'}`)
+        window.alert(`${account.name || id}\n未能读取该渠道的模型清单：${reply?.error?.message || '网关未响应'}`)
         return
       }
-      window.alert(`${account.name || id}\n该渠道共 ${names.length} 个模型\n\n` + (names.join('\n') || '（插件返回空清单）'))
+      window.alert(`${account.name || id}\n共 ${names.length} 个模型\n\n` + (names.join('\n') || '（返回空清单）'))
       return
     }
     const names = (account.models || []).map(item => item.name || item.id).sort()
@@ -1112,6 +1188,38 @@ async function startLogin(provider) {
       if (!url) throw new Error('未返回授权地址')
       window.open(url, '_blank', 'noopener')
       window.alert('已在浏览器打开 Google 授权页。完成授权后回到本页点「刷新」。')
+      return
+    }
+    if (provider === 'chatgpt') {
+      const reply = await rpc('account.create', { provider })
+      const url = reply.value?.loginUrl
+      const pendingId = reply.value?.accountId
+      if (!url) throw new Error('未返回授权地址')
+      window.open(url, '_blank', 'noopener')
+      window.alert('已在浏览器打开 ChatGPT 授权页。完成授权后账号会自动加入号池（也可回到本页点「刷新」）。')
+      if (pendingId) {
+        let polls = 0
+        const pollTimer = setInterval(async () => {
+          polls += 1
+          if (polls > 150) { clearInterval(pollTimer); return }
+          try {
+            const state = await rpc('login.poll', { provider: 'chatgpt', accountId: pendingId })
+            const v = state?.value
+            if (!v?.done) return
+            clearInterval(pollTimer)
+            if (v.success) {
+              notice.hidden = true
+              await load({ cold: true, credits: 'skip' })
+            } else if (v.error) {
+              notice.textContent = `ChatGPT 添加失败：${v.error}`
+              notice.hidden = false
+              notice.scrollIntoView({ block: 'nearest' })
+            }
+          } catch {
+            clearInterval(pollTimer)
+          }
+        }, 2000)
+      }
       return
     }
     if (provider === 'gemini_api') {
@@ -1287,22 +1395,17 @@ async function loadInner({ cold, credits }) {
       // 账号、令牌、积分都在那边。以前只画 antigravity，号池里有 10 个账号却只
       // 显示 2 个——这正是「号池怎么只看到两个」的原因。
       const statuses = model.statuses
-      // 只去问插件渠道的账号。判据是后端能力表里的 `plugin` 标志，不是
-      // `id !== 'antigravity'`：加一个本机渠道（gemini_api）之后，那条判断会把
-      // 它当成插件渠道去调 bridge，得到一个空列表和一堆「未响应」。
+      // 读取所有不在 /ui/quota 的账号渠道。插件账号和本机 ChatGPT / Gemini API
+      // 账号都通过 account.list 暴露。只按 `plugin` 过滤会把刚保存的 ChatGPT
+      // OAuth 账号排除，导致回调已经成功但控制台仍然看不到新账号。
       //
-      // `plugin === undefined` 是**旧后端**（进程还没重启，跑的是 1.3.3 的
-      // web_api）。静态页面是从磁盘读的，代码已经是新的，接口却还没这个字段：
-      // 那时必须退回旧的判据，否则插件账号整片消失，看起来像「号池被清了」。
-      const asksPlugin = (id, row) => (typeof row?.capabilities?.plugin === 'boolean'
-        ? row.capabilities.plugin
-        : id !== 'antigravity' && id !== 'gemini_api')
-      const pluginProviders = Object.keys(statuses).filter(
-        id => asksPlugin(id, statuses[id])
+      const accountProviders = Object.keys(statuses).filter(
+        id => id !== 'antigravity'
           && !RETIRED_CHANNELS.has(id)
           && (statuses[id]?.accounts?.total ?? 0) > 0,
       )
-      const pluginLists = await Promise.all(pluginProviders.map(provider =>
+      const pluginProviders = accountProviders
+      const pluginLists = await Promise.all(accountProviders.map(provider =>
         rpc('account.list', { provider }).catch(() => null)))
 
       // 积分对每个账号是一次上游请求，所以和账号列表分开取、按模式与到期判断。
@@ -1850,12 +1953,14 @@ if (!(await exchangeBootstrap())) {
 function startTimers() {
   stopTimers()
   if (document.hidden) { renderPollNote(); return }
-  // 重置倒计时每 10 秒走一格（不重新发请求）
+  // 重置倒计时每 10 秒走一格（不重新发请求）；不在号池页时跳过整块 #roster-host 重绘
   hotTimer = setInterval(() => {
-    renderResetStrip()
-    if (currentView === 'pool') renderKpi()
     renderSide()
-    renderRoster()
+    if (currentView === 'pool') {
+      renderResetStrip()
+      renderKpi()
+      renderRoster()
+    }
   }, TICK_MS)
   coldTimer = setInterval(() => {
     if (!connected) return
