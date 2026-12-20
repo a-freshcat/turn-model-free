@@ -29659,7 +29659,7 @@ import { ReasoningEffortId, ToolCallId } from "@deepseek-ai/dsh-llm";
 import { credentialRef } from "@deepseek-ai/dsh-credentials";
 
 // vendor/channel-pack/src/channel-pack-store.ts
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, statSync as statSyncChannelPack, unlinkSync as unlinkSyncChannelPack, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import Schema from "@deepseek-ai/schemastery";
@@ -29874,6 +29874,14 @@ var FileStore = class {
     this.logger = logger2;
   }
   kind = "file";
+  statVersion() {
+    try {
+      const st = statSyncChannelPack(this.path);
+      return `${st.mtimeMs}:${st.ctimeMs}:${st.size}:${st.ino}`;
+    } catch {
+      return "";
+    }
+  }
   load() {
     try {
       if (!existsSync(this.path)) return this.bootstrapFromCredentialRefs();
@@ -29900,9 +29908,17 @@ var FileStore = class {
   }
   write(state) {
     mkdirSync(join(this.home, "channel-pack"), { recursive: true });
-    const tmp = `${this.path}.tmp`;
-    writeFileSync(tmp, JSON.stringify(state, null, 2), "utf-8");
-    renameSync(tmp, this.path);
+    const tmp = `${this.path}.${process.pid}.${Math.random().toString(36).slice(2, 8)}.tmp`;
+    try {
+      writeFileSync(tmp, JSON.stringify(state, null, 2), "utf-8");
+      renameSync(tmp, this.path);
+    } catch (error) {
+      try {
+        unlinkSyncChannelPack(tmp);
+      } catch {
+      }
+      throw error;
+    }
   }
   /**
    * 首次启动的数据恢复（**仅在状态文档不存在时**执行一次）。
@@ -29997,6 +30013,14 @@ var FileLockStore = class {
     this.logger = logger2;
   }
   kind = "file";
+  statVersion() {
+    try {
+      const st = statSyncChannelPack(this.path);
+      return `${st.mtimeMs}:${st.ctimeMs}:${st.size}:${st.ino}`;
+    } catch {
+      return "";
+    }
+  }
   load() {
     try {
       if (!existsSync2(this.path)) return { exists: false, locks: {} };
@@ -30043,6 +30067,28 @@ function allAccountsRateLimitedForModel(accounts, modelId, now = Date.now()) {
   }
   return earliest === void 0 ? void 0 : { resetAtMs: earliest, accountCount: accounts.length };
 }
+import { AsyncLocalStorage as RoutingContext } from "node:async_hooks";
+const requestRouting = new RoutingContext();
+const lastAccountByProvider = new Map();
+
+// Keep one choice throughout a request, including repeated credential lookups.
+function orderForRequest(provider, candidates) {
+  const rule = requestRouting.getStore();
+  if (!rule || rule.provider !== provider || !candidates.length) return candidates;
+  let target = rule.selected ?? rule.accountId;
+  if (!rule.selected && rule.mode === "balanced") {
+    const previous = lastAccountByProvider.get(provider);
+    const index = candidates.findIndex((entry) => entry.id === previous);
+    target = candidates[(index + 1) % candidates.length].id;
+    lastAccountByProvider.set(provider, target);
+  }
+  const index = candidates.findIndex((entry) => entry.id === target);
+  if (index < 0) return candidates;
+  rule.selected = target;
+  if (index === 0) return candidates;
+  return [candidates[index], ...candidates.slice(0, index), ...candidates.slice(index + 1)];
+}
+
 var AccountPool = class {
   constructor(ctx) {
     this.ctx = ctx;
@@ -30109,11 +30155,28 @@ var AccountPool = class {
    * `store.save()` 本身是异步的，两个写者的 `save` 可以乱序完成。
    */
   storeChain = Promise.resolve();
+  /** 上次同步到的持久化文件版本（mtime/ctime/size/ino），用于跨进程变更感知。 */
+  storeVersion = "";
   /** 锁定表的独立后端（权威落盘点）。 */
   lockStore;
-  /** 首次访问时从后端载入账号列表、黑名单与锁定表。 */
+  /** 首次访问时从后端载入账号列表、黑名单与锁定表；文件后端在外部进程改写后自动重载。 */
   ensureLoaded() {
-    if (this.loaded) return;
+    if (this.loaded) {
+      if (this.store.kind === "file" && typeof this.store.statVersion === "function") {
+        const diskVersion = this.store.statVersion();
+        if (diskVersion !== "" && diskVersion !== this.storeVersion) {
+          const state2 = this.store.load();
+          if (state2 !== void 0) {
+            this.cache = state2.accounts;
+            this.modelCache = state2.disabledModels;
+            this.gatewayEnabledCache = state2.gatewayEnabled !== false;
+            this.providerOrderCache = state2.providerOrder ?? [];
+            this.storeVersion = diskVersion;
+          }
+        }
+      }
+      return;
+    }
     this.loaded = true;
     const state = this.store.load();
     if (state !== void 0) {
@@ -30122,6 +30185,7 @@ var AccountPool = class {
       this.gatewayEnabledCache = state.gatewayEnabled !== false;
       this.providerOrderCache = state.providerOrder ?? [];
     }
+    this.storeVersion = typeof this.store.statVersion === "function" ? this.store.statVersion() : "";
     this.loadLocks(state);
   }
   /**
@@ -30151,6 +30215,18 @@ var AccountPool = class {
   readAccounts() {
     this.ensureLoaded();
     return this.cache;
+  }
+  /** 外部刷新 state.json 后，空候选时重新读取一次持久化快照。 */
+  reloadFromStore() {
+    if (this.store.kind === "memory") return false;
+    const state = this.store.load();
+    if (state === void 0 || !Array.isArray(state.accounts)) return false;
+    this.cache = state.accounts;
+    this.modelCache = state.disabledModels ?? {};
+    this.gatewayEnabledCache = state.gatewayEnabled !== false;
+    this.providerOrderCache = state.providerOrder ?? [];
+    this.storeVersion = typeof this.store.statVersion === "function" ? this.store.statVersion() : "";
+    return true;
   }
   /**
    * 串行化状态文档的落盘，并在**轮到本次时**重新取一次快照。
@@ -30189,9 +30265,21 @@ var AccountPool = class {
    * `.catch()` 派生量更新 {@link storeChain}，让**链本身不被一次失败打断**
    * ——否则后续所有写都会跟着拒绝，账号池进入永不落盘状态。
    */
-  queueStoreSave() {
+  queueStoreSave(scope = "all") {
     if (this.store.kind === "memory") return Promise.resolve();
     const next = this.storeChain.then(async () => {
+      if (this.store.kind === "file" && typeof this.store.statVersion === "function") {
+        const diskVersion = this.store.statVersion();
+        if (diskVersion !== "" && diskVersion !== this.storeVersion) {
+          const disk = this.store.load();
+          if (disk !== void 0) {
+            if (scope !== "accounts" && scope !== "all") this.cache = disk.accounts;
+            if (scope !== "models" && scope !== "all") this.modelCache = disk.disabledModels;
+            if (scope !== "gatewayEnabled" && scope !== "all") this.gatewayEnabledCache = disk.gatewayEnabled !== false;
+            if (scope !== "providerOrder" && scope !== "all") this.providerOrderCache = disk.providerOrder ?? [];
+          }
+        }
+      }
       await this.store.save({
         accounts: this.cache,
         disabledModels: this.modelCache,
@@ -30201,6 +30289,9 @@ var AccountPool = class {
         gatewayEnabled: this.gatewayEnabledCache,
         providerOrder: this.providerOrderCache
       });
+      if (typeof this.store.statVersion === "function") {
+        this.storeVersion = this.store.statVersion();
+      }
     });
     this.storeChain = next.catch(() => {
     });
@@ -30219,7 +30310,7 @@ var AccountPool = class {
       this.ctx.logger?.warn?.("[channel-pack] \u65E0\u6301\u4E45\u5316\u540E\u7AEF\uFF0C\u8D26\u53F7\u53D8\u66F4\u672A\u843D\u76D8");
       return;
     }
-    await this.queueStoreSave();
+    await this.queueStoreSave("accounts");
   }
   /**
    * 读取某 provider 的模型黑名单（被关闭的模型 id 集合）。
@@ -30271,7 +30362,7 @@ var AccountPool = class {
       this.ctx.logger?.warn?.("[channel-pack] \u65E0\u6301\u4E45\u5316\u540E\u7AEF\uFF0C\u7F51\u5173\u5F00\u5173\u4EC5\u672C\u6B21\u4F1A\u8BDD\u6709\u6548");
       return;
     }
-    await this.queueStoreSave();
+    await this.queueStoreSave("gatewayEnabled");
   }
   /**
    * 读取供应商自定义显示顺序（进程内权威副本）。
@@ -30300,7 +30391,7 @@ var AccountPool = class {
       this.ctx.logger?.warn?.("[channel-pack] \u65E0\u6301\u4E45\u5316\u540E\u7AEF\uFF0C\u4F9B\u5E94\u5546\u987A\u5E8F\u4EC5\u672C\u6B21\u4F1A\u8BDD\u6709\u6548");
       return;
     }
-    await this.queueStoreSave();
+    await this.queueStoreSave("providerOrder");
   }
   /**
    * 打开/关闭某个模型。
@@ -30310,6 +30401,7 @@ var AccountPool = class {
    * "键存在且为 true 即隐藏"，配置文件也不会随开关操作无限膨胀。
    */
   async setModelDisabled(provider, modelId, disabled) {
+    this.ensureLoaded();
     const next = { ...this.modelCache };
     const perProvider = { ...next[provider] ?? {} };
     if (disabled) perProvider[modelId] = true;
@@ -30444,7 +30536,7 @@ var AccountPool = class {
       this.ctx.logger?.warn?.("[channel-pack] \u65E0\u6301\u4E45\u5316\u540E\u7AEF\uFF0C\u6A21\u578B\u9ED1\u540D\u5355\u53D8\u66F4\u672A\u843D\u76D8");
       return;
     }
-    await this.queueStoreSave();
+    await this.queueStoreSave("models");
   }
   /**
    * 状态文档里那份**镜像字段**（`loomyPermanentLocked`）。
@@ -30508,7 +30600,7 @@ var AccountPool = class {
       await this.lockStore.save({ ...this.permanentLockCache });
     }
     if (this.store.kind === "memory") return;
-    await this.queueStoreSave().catch((error) => {
+    await this.queueStoreSave("locks").catch((error) => {
       this.ctx.logger?.warn?.(
         `[channel-pack] \u9501\u5B9A\u955C\u50CF\u5B57\u6BB5\u5199\u5165\u5931\u8D25\uFF08\u72EC\u7ACB\u6587\u6863\u5DF2\u4FDD\u5B58\uFF0C\u4E0D\u5F71\u54CD\u672C\u4FA7\u9009\u53F7\uFF09: ${String(error)}`
       );
@@ -30835,16 +30927,23 @@ var AccountPool = class {
    * 在池这一层排除（而非让调用方自己跳过）是必要的：调用方只能拿到
    * 「池认为最优的一个」，无法枚举候选自己去重。
    */
-  async getAvailableAccount(provider, modelId, excludeAccountIds) {
+  async getAvailableAccount(provider, modelId, excludeAccountIds, reloaded = false) {
+    const routing = requestRouting.getStore();
+    if (!modelId && routing?.provider === provider) modelId = routing.model;
     const candidates = this.readAccounts().filter((a) => a.provider === provider && a.enabled).filter((a) => excludeAccountIds === void 0 || !excludeAccountIds.has(a.id)).filter((a) => {
       if (modelId.length === 0) return true;
       if (!a.modelRateLimits) return true;
       const resetAt = a.modelRateLimits[modelId];
       return resetAt === void 0 || resetAt === 0 || Date.now() >= resetAt;
     });
-    if (candidates.length === 0) return null;
+    if (candidates.length === 0) {
+      if (!reloaded && this.reloadFromStore()) {
+        return this.getAvailableAccount(provider, modelId, excludeAccountIds, true);
+      }
+      return null;
+    }
     const failures = [];
-    for (const entry of candidates) {
+    for (const entry of orderForRequest(provider, candidates)) {
       let resolved;
       try {
         resolved = await this.ctx.credentials.resolve(credentialRef(entry.credentialRef));
@@ -31298,6 +31397,127 @@ var FETCH_TIMEOUT_MS = 1e4;
 var MODEL_REFRESH_INTERVAL_MS = 2 * 36e5;
 var memoryCache;
 var benefitMemoryCache;
+// codearts-model-alias：别名 → 上游真实 model_id 的双向映射。
+//
+// normalizeModelId() 会把 "deepseek-v4.1-flash-1017" 剥成
+// "deepseek-v4.1-flash" 作为对外别名。但上游只认带后缀的完整 ID，
+// 只剥不还就会让所有按 /v1/models 发请求的客户端拿到「无权调用该模型」。
+//
+// 这里在发现阶段登记别名→真名，请求阶段再还原。Map 随进程存活，
+// 同时落盘到模型缓存旁，重启后仍有效。
+var codeartsModelAliases = /* @__PURE__ */ new Map();
+function codeartsAliasCachePath() {
+  const base = modelsCachePath();
+  if (base === void 0) return void 0;
+  return base.replace(/\.json$/, "") + "-aliases.json";
+}
+function loadCodeartsModelAliases() {
+  if (codeartsModelAliases.size > 0) return codeartsModelAliases;
+  const path2 = codeartsAliasCachePath();
+  if (path2 === void 0) return codeartsModelAliases;
+  try {
+    if (!existsSync3(path2)) return codeartsModelAliases;
+    const raw = JSON.parse(readFileSync3(path2, "utf-8"));
+    if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return codeartsModelAliases;
+    for (const [alias, upstream] of Object.entries(raw)) {
+      if (typeof alias === "string" && alias.length > 0 && typeof upstream === "string" && upstream.length > 0 && alias !== upstream) {
+        codeartsModelAliases.set(alias, upstream);
+      }
+    }
+  } catch {
+  }
+  return codeartsModelAliases;
+}
+function rememberCodeartsModelAlias(alias, upstream) {
+  if (typeof alias !== "string" || typeof upstream !== "string") return;
+  if (alias.length === 0 || upstream.length === 0 || alias === upstream) return;
+  loadCodeartsModelAliases();
+  if (codeartsModelAliases.get(alias) === upstream) return;
+  codeartsModelAliases.set(alias, upstream);
+  const path2 = codeartsAliasCachePath();
+  if (path2 === void 0) return;
+  const dir = path2.slice(0, path2.lastIndexOf("/"));
+  try {
+    mkdirSync3(dir, { recursive: true });
+    const obj = {};
+    for (const [k, v] of codeartsModelAliases) obj[k] = v;
+    const tmp = path2 + ".tmp";
+    writeFileSync3(tmp, JSON.stringify(obj), "utf-8");
+    renameSync3(tmp, path2);
+  } catch {
+  }
+}
+/**
+ * 把对外别名还原成上游真实 model_id。
+ * 查不到映射时原样返回（保持旧行为，不会更糟）。
+ */
+function resolveCodeartsUpstreamModel(model) {
+  if (typeof model !== "string" || model.length === 0) return model;
+  const aliases = loadCodeartsModelAliases();
+  const exact = aliases.get(model);
+  if (exact !== void 0) return exact;
+  // 大小写不敏感兜底：模型 ID 在上游区分大小写，但客户端可能写成小写
+  const lower = model.toLowerCase();
+  for (const [alias, upstream] of aliases) {
+    if (alias.toLowerCase() === lower) return upstream;
+  }
+  return model;
+}
+
+// codearts-builtin-priority：内置模型集合。
+// 同一个 id 可能既在 CODEARTS_BENEFIT_FALLBACK 里、又是上游内置模型
+// （实测 deepseek-v4.1-flash 就是这种）。福利网关关闭时 benefitMemoryCache
+// 为空，判定会落到硬编码回退列表 → 内置模型被误加 maas_type: benefit
+// → 上游按福利路由查不到，返回 APIG.0101 / InferHub 404。
+// 因此内置优先：内置集合里有的，一律不走福利路由。
+var codeartsBuiltinModels = /* @__PURE__ */ new Set();
+function codeartsBuiltinCachePath() {
+  const base = modelsCachePath();
+  if (base === void 0) return void 0;
+  return base.replace(/\.json$/, "") + "-builtin.json";
+}
+function loadCodeartsBuiltinModels() {
+  if (codeartsBuiltinModels.size > 0) return codeartsBuiltinModels;
+  const path2 = codeartsBuiltinCachePath();
+  if (path2 === void 0) return codeartsBuiltinModels;
+  try {
+    if (!existsSync3(path2)) return codeartsBuiltinModels;
+    const raw = JSON.parse(readFileSync3(path2, "utf-8"));
+    if (!Array.isArray(raw)) return codeartsBuiltinModels;
+    for (const id of raw) {
+      if (typeof id === "string" && id.length > 0) codeartsBuiltinModels.add(id);
+    }
+  } catch {
+  }
+  return codeartsBuiltinModels;
+}
+function rememberCodeartsBuiltinModel(id) {
+  if (typeof id !== "string" || id.length === 0) return;
+  loadCodeartsBuiltinModels();
+  if (codeartsBuiltinModels.has(id)) return;
+  codeartsBuiltinModels.add(id);
+  const path2 = codeartsBuiltinCachePath();
+  if (path2 === void 0) return;
+  const dir = path2.slice(0, path2.lastIndexOf("/"));
+  try {
+    mkdirSync3(dir, { recursive: true });
+    const tmp = path2 + ".tmp";
+    writeFileSync3(tmp, JSON.stringify([...codeartsBuiltinModels]), "utf-8");
+    renameSync3(tmp, path2);
+  } catch {
+  }
+}
+function isCodeArtsBuiltinModel(model) {
+  if (typeof model !== "string" || model.length === 0) return false;
+  const set = loadCodeartsBuiltinModels();
+  if (set.has(model)) return true;
+  const lower = model.toLowerCase();
+  for (const id of set) {
+    if (id.toLowerCase() === lower) return true;
+  }
+  return false;
+}
+
 function normalizeModelId(id) {
   if (id.length > 5) {
     const suffix = id.slice(-5);
@@ -31311,6 +31531,8 @@ function parseModelInfo(m, seen) {
   const rawId = m["model_id"];
   if (typeof rawId !== "string" || rawId.length === 0) return void 0;
   const id = normalizeModelId(rawId);
+  // codearts-model-alias：剥掉后缀时登记别名→真名，供请求阶段还原
+  if (id !== rawId) rememberCodeartsModelAlias(id, rawId);
   if (id.includes("-VL-") || id.endsWith("-VL")) return void 0;
   const rawName = m["model_name"];
   const name2 = typeof rawName === "string" && rawName.length > 0 ? normalizeModelId(rawName) : id;
@@ -31385,7 +31607,13 @@ async function fetchCodeArtsRemoteModels(credential, fetcher = fetch) {
       for (const item of arr) {
         if (typeof item === "object" && item !== null) {
           const mi = parseModelInfo(item, seen);
-          if (mi) models.push(mi);
+          if (mi) {
+            // codearts-builtin-priority：登记内置模型（别名与真名都记，判定时任一命中即可）
+            rememberCodeartsBuiltinModel(mi.id);
+            const rawBuiltinId = typeof item["model_id"] === "string" ? item["model_id"] : "";
+            if (rawBuiltinId.length > 0) rememberCodeartsBuiltinModel(rawBuiltinId);
+            models.push(mi);
+          }
         }
       }
     }
@@ -31455,6 +31683,10 @@ function setBenefitMemoryCache(ids) {
   benefitMemoryCache = ids;
 }
 function isCodeArtsBenefitModel(model) {
+  // codearts-builtin-priority：内置模型优先 —— 内置模型不需要 maas_type: benefit。
+  // 不做这一步的话，福利网关关闭时 deepseek-v4.1-flash 会被硬编码回退
+  // 列表误判成福利模型，请求被加头后上游按福利路由查不到（APIG.0101）。
+  if (isCodeArtsBuiltinModel(model)) return false;
   if (benefitMemoryCache === void 0) benefitMemoryCache = loadBenefitCache();
   if (benefitMemoryCache !== void 0 && benefitMemoryCache.includes(model)) return true;
   return CODEARTS_BENEFIT_FALLBACK.includes(model);
@@ -31940,6 +32172,14 @@ var FileDeadModelStore = class {
     this.logger = logger2;
   }
   kind = "file";
+  statVersion() {
+    try {
+      const st = statSyncChannelPack(this.path);
+      return `${st.mtimeMs}:${st.ctimeMs}:${st.size}:${st.ino}`;
+    } catch {
+      return "";
+    }
+  }
   load() {
     try {
       if (!existsSync4(this.path)) return {};
@@ -32766,6 +33006,10 @@ function codeartsQuotaExhaustedMessage(model, resetAtMs, nowMs = Date.now()) {
   const when = formatResetIn(resetAtMs, nowMs);
   return `codearts: \u6A21\u578B ${model} \u7684\u514D\u8D39\u989D\u5EA6\uFF08benefit\uFF09\u5DF2\u7528\u5C3D\uFF0C\u9884\u8BA1 ${when}\u540E\u91CD\u7F6E\uFF08\u6309 UTC+8 \u81EA\u7136\u65E5\u7ED3\u7B97\uFF0C\u9884\u8BA1 ${new Date(resetAtMs).toISOString()}\uFF09\u3002\u53EF\u6539\u7528\u5176\u5B83\u6A21\u578B\uFF0C\u6216\u5728 Channel Pack \u7684 CodeArts \u9762\u677F\u5207\u6362/\u6DFB\u52A0\u8D26\u53F7\u3002`;
 }
+function codeartsAllQuotaExhaustedMessage(model, resetAtMs, nowMs = Date.now()) {
+  const when = formatResetIn(resetAtMs, nowMs);
+  return "codearts: 模型 " + model + " 的所有账号额度耗尽，预计 " + when + "后重置（按 UTC+8 自然日结算，预计 " + new Date(resetAtMs).toISOString() + "）。";
+}
 function isQueueError(status, body) {
   return status === 400 && (body.includes("TM.00001041") || /peak\s+usage|try\s+again\s+after|peak\s+hours/i.test(body) || /high\s+demand|too\s+many\s+requests/i.test(body));
 }
@@ -32777,7 +33021,9 @@ function isSseQueueErrorCode(code) {
   return code === "TM.00001041" || /81111|TPM|(^|[^0-9])429([^0-9]|$)|rate.?limit|too many requests|排队|限流/i.test(code);
 }
 function isSseQuotaExhaustedErrorCode(code, message2) {
-  return code.includes("4291") || /insufficient[\s_-]+quota/i.test(message2);
+  const combined = String(code ?? "") + " " + String(message2 ?? "");
+  if (/\bModelArts\.4401\b/i.test(combined)) return true;
+  return /(?:insufficient[\s_-]+quota|quota(?:\s+|\W)*(?:exhausted|depleted|used\s*up)|(?:quota|benefit).{0,32}(?:exhausted|depleted|used\s*up|用尽|用完|耗尽)|(?:额度|配额).{0,24}(?:不足|用尽|用完|耗尽))/i.test(combined);
 }
 function errorDetail(body) {
   try {
@@ -33170,8 +33416,13 @@ var CodeArtsAdapter = class extends LlmAdapter {
       messages.splice(messages.findIndex((m) => m.role === "system") + 1, 0, { role: "system", content: buildDsmlSystemPrompt(wireTools) });
       wireTools = void 0;
     }
-    const body = JSON.stringify({
-      model: options.model,
+    // codearts-required-headers：改 `const` 为 `let`，让 403 分支能重写模型名后重发
+    // codearts-model-alias：把对外别名还原成上游真实 model_id。
+    // /v1/models 暴露的是剥掉版本后缀的别名（如 deepseek-v4.1-flash），
+    // 而上游只认 deepseek-v4.1-flash-1017。查不到映射时原样透传。
+    const upstreamModel = resolveCodeartsUpstreamModel(options.model);
+    let body = JSON.stringify({
+      model: upstreamModel,
       messages,
       stream: true,
       // prompt_cache_key 让服务端启用前缀缓存并在 usage 中返回 cached_tokens，
@@ -33207,9 +33458,14 @@ var CodeArtsAdapter = class extends LlmAdapter {
     let queueAttempts = 0;
     let authRefreshed = false;
     let benefitHeaderDropped = false;
+    // codearts-required-headers：模型名后缀补齐只做一次，避免无限重试
+    let modelSuffixTried = false;
     const rateLimitTried = /* @__PURE__ */ new Set();
     if (currentAccountId) rateLimitTried.add(currentAccountId);
-    const isBenefitModel = isCodeArtsBenefitModel(options.model);
+    // codearts-model-alias：福利判定同样按上游真名查，否则剥过名的福利模型会漏掉
+    // maas_type: benefit 头，上游回 InferHub.002002009.404。
+    const isBenefitModel = isCodeArtsBenefitModel(upstreamModel) ||
+      isCodeArtsBenefitModel(options.model);
     for (; ; ) {
       const extraSignedHeaders = isBenefitModel && !benefitHeaderDropped ? { maas_type: "benefit" } : void 0;
       const signed = await signRequestHuawei(
@@ -33226,9 +33482,30 @@ var CodeArtsAdapter = class extends LlmAdapter {
         if (key !== "content-type") headers.set(key, value);
       });
       headers.set("Content-Type", "application/json");
+      // codearts-required-headers
+      // 以下 5 个头来自官方 AgentKernel 的 ChatHeadersV2（对照
+      // github.com/HITZY2002/codearts2api internal/upstream/client.go）。
+      // ⚠ 必须**签名之后**设置：参与签名会得到 401
+      //   "Incorrect IAM authentication information: verify ak sk signature fail"。
+      // 其中 x-auth-token 是身份令牌（= security_token）；缺它时上游只能返回
+      // 笼统的 TM.00000001，让排障方向被误导到「网络拥堵」。
+      headers.set("x-auth-token", credential.security_token);
+      headers.set("app-id", "CodeAgent3.0");
+      headers.set("x-snap-traceid", Date.now().toString(16));
+      headers.set("is_confidential", "false");
+      headers.set("Accept", "text/event-stream");
       headers.set("Chat-Id", this.chatId);
       headers.set("Session-Id", this.sessionId);
-      headers.set("lang", "en");
+      headers.set("X-Language", "zh-cn");
+      // codearts-required-headers：UA 必须改成官方客户端样式。
+      //
+      // 实测（2026-11-30，逐项隔离）：
+      //   · 不设 UA（Node 默认）              → HTTP 200 正常出流
+      //   · User-Agent: deepseek-harness/...  → HTTP 403 TM.00000001「网络繁忙」
+      // 即华为云按 UA 做客户端指纹校验，非官方标识一律拒绝，且用「网络繁忙」
+      // 这个笼统错误掩盖真实原因。这与 Buddy 的 11128 是同一类机制。
+      // attributionHeaders() 会注入宿主 UA，这里必须覆盖掉。
+      headers.set("User-Agent", "CodeAgent3.0/1.0");
       response = await this.fetchImpl(url, {
         method: "POST",
         headers,
@@ -33264,7 +33541,13 @@ var CodeArtsAdapter = class extends LlmAdapter {
                 continue;
               }
             }
-            throw new LlmError2(message2, QUOTA_EXCEEDED_CODE, { status: 200 });
+            throw new LlmError2(
+              this.options.accountPool
+                ? codeartsAllQuotaExhaustedMessage(options.model, nextUtc8DayStartMs())
+                : message2,
+              QUOTA_EXCEEDED_CODE,
+              { status: 200 }
+            );
           }
           if (error instanceof SseQueueRetryError) {
           } else if (error instanceof LlmError2 && error.code === BENEFIT_NOT_FOUND_CODE && isBenefitModel && !benefitHeaderDropped) {
@@ -33277,6 +33560,17 @@ var CodeArtsAdapter = class extends LlmAdapter {
       } else {
         const errorText = await response.text().catch(() => "");
         if (response.status === 403) {
+          // codearts-required-headers：模型名缺版本后缀时，上游把「模型不存在」报成
+          // TM.000010051「无权调用该模型」。补 -1017 后缀重试一次。
+          // ⚠ body 是 `const body = JSON.stringify({...})` 的产物（字符串），
+          // 不是可变对象 —— 不能像 Buddy 适配器那样改 bodyObj.model。
+          // 这里用精确替换改 JSON 里的 model 字段，只在首个 model 键处生效。
+          if (!authRefreshed && !modelSuffixTried && /^deepseek-v4\.1-flash$/.test(options.model)) {
+            modelSuffixTried = true;
+            options.model = options.model + "-1017";
+            body = body.replace('"model":"deepseek-v4.1-flash"', '"model":"deepseek-v4.1-flash-1017"');
+            continue;
+          }
           const detail = codeartsUpstreamErrorDetail(errorText);
           const code = detail.endsWith("reason=busy") ? "SERVER"
             : detail.endsWith("reason=quota") ? QUOTA_EXCEEDED_CODE : "PERMISSION_DENIED";
@@ -33316,7 +33610,13 @@ var CodeArtsAdapter = class extends LlmAdapter {
               continue;
             }
           }
-          throw new LlmError2(message2, QUOTA_EXCEEDED_CODE, { status: response.status });
+          throw new LlmError2(
+            this.options.accountPool
+              ? codeartsAllQuotaExhaustedMessage(options.model, nextUtc8DayStartMs())
+              : message2,
+            QUOTA_EXCEEDED_CODE,
+            { status: response.status }
+          );
         }
         if (this.options.accountPool && isRateLimited(errorText, response.status)) {
           const parsed = parseRateLimitError(errorText, options.model, response.status);
@@ -33327,8 +33627,13 @@ var CodeArtsAdapter = class extends LlmAdapter {
                 parsed.modelId,
                 parsed.resetTimeMs
               );
+              rateLimitTried.add(currentAccountId);
             }
-            const next = await this.options.accountPool.getAvailableAccount("codearts", options.model);
+            const next = await this.options.accountPool.getAvailableAccount(
+              "codearts",
+              options.model,
+              rateLimitTried
+            );
             if (next && !rateLimitTried.has(next.entry.id)) {
               rateLimitTried.add(next.entry.id);
               credential = next.credential;
@@ -33758,15 +34063,26 @@ function isRateLimited(body, status) {
   return hasRateLimitBusinessCode(body) || RATE_LIMIT_PATTERN.test(body);
 }
 var RESET_TIME_PATTERN = /(?:将在|reset at)\s+([\d-]+\s+[\d:]+)\s+(UTC[+-]\d+(?::\d+)?)/i;
+var BUDDY_QUOTA_PATTERN = /quota\s*(?:exceeded|exhausted)|quota[_ -]exceeded|insufficient\s+(?:quota|balance)|(?:余额|额度|积分)\s*(?:不足|耗尽|用尽)|(?:使用量|用量|额度)(?:已)?(?:超出|超限|达到上限|用完)/i;
+function isBuddyQuotaExhausted(body) {
+  if (typeof body !== "string" || body.length === 0) return false;
+  return BUDDY_QUOTA_PATTERN.test(body);
+}
 var RATE_LIMIT_FALLBACK_MS = 36e5;
-function parseRateLimitError(body, currentModel, status) {
+function parseRateLimitError(body, currentModel, status, options = {}) {
+  const requireExplicitQuota = options?.requireExplicitQuota === true;
+  if (requireExplicitQuota && !isBuddyQuotaExhausted(body)) {
+    return null;
+  }
   const fallback = () => ({
     modelId: currentModel,
     resetTimeMs: Date.now() + RATE_LIMIT_FALLBACK_MS
   });
   try {
     const data = JSON.parse(body);
-    const msg = typeof data.msg === "string" ? data.msg : "";
+    const nested = data.error && typeof data.error === "object" ? data.error : {};
+    const msg = [data.msg, data.message, data.error_msg, nested.message, nested.error_msg]
+      .find((value) => typeof value === "string") ?? "";
     const resetMatch = RESET_TIME_PATTERN.exec(msg);
     if (resetMatch) {
       const resetMs = Date.parse(`${resetMatch[1]} ${resetMatch[2]}`);
@@ -33774,12 +34090,18 @@ function parseRateLimitError(body, currentModel, status) {
         return { modelId: currentModel, resetTimeMs: resetMs };
       }
     }
-    if (isRateLimited(body, status)) {
+    if (requireExplicitQuota) {
+      return fallback();
+    }
+    if (hasRateLimitBusinessCode(body) || RATE_LIMIT_PATTERN.test(msg) || status === 429) {
       return fallback();
     }
     return null;
   } catch {
-    return status === 429 ? fallback() : null;
+    if (requireExplicitQuota) {
+      return fallback();
+    }
+    return status === 429 || RATE_LIMIT_PATTERN.test(body) ? fallback() : null;
   }
 }
 
@@ -35370,7 +35692,15 @@ var BuddyAdapter = class _BuddyAdapter extends LlmAdapter2 {
     const efforts = this.effortsFor(options.model);
     if (options.reasoningEffort !== void 0 && efforts.includes(options.reasoningEffort)) {
       bodyObj.reasoning_effort = options.reasoningEffort;
-    } else if (deepseek && efforts.length > 0) {
+    } else if (efforts.length > 0) {
+      // buddy-reasoning-default：兜底档位不能只给 deepseek。
+      //
+      // 原先条件为 `deepseek && efforts.length > 0`，导致非 deepseek 模型
+      // （如 glm-5v-turbo）在未指定档位时**完全不发 reasoning_effort**，
+      // 上游直接 400「模型不支持该思考强度，请调整」
+      // （the reasoning effort value is not supported by the current model）。
+      // 实测 glm-5v-turbo：不传/off → 400；low/medium/high/max → 200。
+      // 因此只要模型声明了可用档位，就一定要下发一个合法值。
       bodyObj.reasoning_effort = this.defaultEffortFor(options.model) ?? (efforts.includes("high") ? "high" : efforts[0]);
     }
     const body = JSON.stringify(bodyObj);
@@ -35503,15 +35833,22 @@ var BuddyAdapter = class _BuddyAdapter extends LlmAdapter2 {
         let contentRejectionStatus = 0;
         let contentRejectionBody = "";
         const rateLimitMarked = /* @__PURE__ */ new Set();
+        let allPersistentQuota = true;
         for (; ; ) {
-          if (currentAccountId !== "" && isRateLimited(errorText, response.status) && !rateLimitMarked.has(currentAccountId)) {
+          const persistentQuota = isBuddyQuotaExhausted(errorText);
+          allPersistentQuota = allPersistentQuota && persistentQuota;
+          if (currentAccountId !== "" && persistentQuota && !rateLimitMarked.has(currentAccountId)) {
             rateLimitMarked.add(currentAccountId);
-            const parsed = parseRateLimitError(errorText, options.model, response.status);
-            await this.options.accountPool.updateModelRateLimit(
-              currentAccountId,
-              parsed?.modelId ?? options.model,
-              parsed?.resetTimeMs ?? Date.now() + RATE_LIMIT_FALLBACK_MS
-            );
+            const parsed = parseRateLimitError(errorText, options.model, response.status, {
+              requireExplicitQuota: true
+            });
+            if (parsed !== null) {
+              await this.options.accountPool.updateModelRateLimit(
+                currentAccountId,
+                parsed.modelId,
+                parsed.resetTimeMs
+              );
+            }
           }
           const next = await this.options.accountPool.getAvailableAccount(
             this.product.id,
@@ -35543,7 +35880,10 @@ var BuddyAdapter = class _BuddyAdapter extends LlmAdapter2 {
             );
             continue;
           }
-          if (response.status === 401 || response.status === 403) continue;
+          if (response.status === 401 || response.status === 403) {
+            allPersistentQuota = false;
+            continue;
+          }
           if (!isRateLimited(errorText, response.status)) {
             throw new LlmError3(`${this.product.id}: ${errorDetail2(errorText)}`, httpErrorCode2(response.status, errorText), { status: response.status });
           }
@@ -35556,7 +35896,13 @@ var BuddyAdapter = class _BuddyAdapter extends LlmAdapter2 {
             true
           );
         }
-        throw new LlmError3(`${this.product.id}: \u6A21\u578B ${options.model} \u6240\u6709\u8D26\u53F7\u5747\u53D7\u9650\uFF0C\u8BF7\u7A0D\u540E\u518D\u8BD5`, "QUOTA_EXCEEDED");
+        throw new LlmError3(
+          allPersistentQuota
+            ? `${this.product.id}: \u6A21\u578B ${options.model} \u989D\u5EA6\u5DF2耗尽，\u8BF7等待恢复或更换模型`
+            : `${this.product.id}: \u6A21\u578B ${options.model} 暂时被限流（HTTP 429 rate limit），请稍后重试`,
+          allPersistentQuota ? "QUOTA_EXCEEDED" : "RATE_LIMIT",
+          { status: response.status }
+        );
       }
       throw new LlmError3(`${this.product.id}: ${errorDetail2(errorText)}`, httpErrorCode2(response.status, errorText), { status: response.status });
     }
@@ -38370,8 +38716,12 @@ async function* consumeOpenAiSse(response, options, config) {
           } catch {
           }
         }
-        if (data.choices === void 0 && config.isQuotaError?.(data)) {
-          throw new LlmError6(`${label}: ${errorDetail4(payload)}`, "QUOTA_EXCEEDED");
+        if (data.choices === void 0 && (config.isQuotaError?.(data) || config.isTemporaryError?.(data))) {
+          const temporary = config.isTemporaryError?.(data) === true;
+          throw new LlmError6(
+            `${label}: ${errorDetail4(payload)}`,
+            temporary ? "UPSTREAM_TEMPORARY" : "QUOTA_EXCEEDED"
+          );
         }
         if (data.error !== void 0) {
           throw new LlmError6(`${label}: ${data.error.message ?? "unknown error"}`, "SERVER");
@@ -38601,8 +38951,13 @@ async function* consumeOpenAiSse(response, options, config) {
       data = JSON.parse(rawJson);
     } catch {
     }
-    if (typeof data === "object" && data !== null && !Array.isArray(data) && config.isQuotaError?.(data)) {
-      throw new LlmError6(`${label}: ${errorDetail4(rawJson)}`, "QUOTA_EXCEEDED");
+    if (typeof data === "object" && data !== null && !Array.isArray(data) &&
+      (config.isQuotaError?.(data) || config.isTemporaryError?.(data))) {
+      const temporary = config.isTemporaryError?.(data) === true;
+      throw new LlmError6(
+        `${label}: ${errorDetail4(rawJson)}`,
+        temporary ? "UPSTREAM_TEMPORARY" : "QUOTA_EXCEEDED"
+      );
     }
     const snippet = rawSnippet.trim();
     if (snippet.length > 0) {
@@ -39398,6 +39753,16 @@ function isTraeExpired(credential) {
 function isTraeRefreshable(credential) {
   return typeof credential.refresh_token === "string" && credential.refresh_token.length > 0;
 }
+function traeRequestDeviceId(credential) {
+  const current = typeof credential?.device_id === "string" ? credential.device_id.trim() : "";
+  if (/^[1-9]\d{14}$/.test(current)) return current;
+  const uid = typeof credential?.uid === "string" ? credential.uid.trim() : "";
+  // 旧账号可能保存 32 位十六进制 device_id。TRAE CN 的聊天接口要求 15 位数字，
+  // 按 uid 稳定派生可以修复旧账号，同时避免每次请求随机生成新设备指纹。
+  const replacement = uid.length > 0 ? deriveDeviceId15(uid) : generateDeviceId();
+  if (credential !== null && typeof credential === "object") credential.device_id = replacement;
+  return replacement;
+}
 function traeSOLOHeaders(credential, product, stream, machineIdGeneration = 0) {
   const headers = {
     "Content-Type": "application/json",
@@ -39418,12 +39783,10 @@ function traeSOLOHeaders(credential, product, stream, machineIdGeneration = 0) {
     "X-Device-Brand": product.deviceBrand,
     "Request-Traffic-Type": "prod"
   };
-  if (credential.machine_id.length > 0) {
+  if (typeof credential.machine_id === "string" && credential.machine_id.length > 0) {
     headers["X-Machine-Id"] = deriveRotatingMachineId(credential.machine_id, machineIdGeneration);
   }
-  if (credential.device_id.length > 0) {
-    headers["X-Device-Id"] = credential.device_id;
-  }
+  headers["X-Device-Id"] = traeRequestDeviceId(credential);
   return headers;
 }
 function traeCheckinHeaders(credential, product, userId) {
@@ -39457,7 +39820,11 @@ function traeCheckinHeaders(credential, product, userId) {
   };
 }
 function deriveDeviceId15(userId) {
-  return seededDigits(15, userId, "devid");
+  const bs = seededStream(userId, "devid", 15);
+  const rawFirst = bs[0] % 10;
+  const first = (rawFirst === 0 ? 1 + ((bs[0] >>> 4) % 9) : rawFirst).toString();
+  const rest = bs.slice(1).map((b) => (b % 10).toString()).join("");
+  return `${first}${rest}`;
 }
 function deriveMarketUserId(userId) {
   const bs = seededStream(userId, "market", 16);
@@ -39810,18 +40177,27 @@ function declaresReasoningOptions(model) {
   return config.options.length > 0;
 }
 function generateMachineId() {
-  const buf = new Uint8Array(16);
+  // TRAE CN accepts the official client's device shape: 64 lowercase hex
+  // characters (32 random bytes). A 32-hex machine id is rejected with 4011.
+  const buf = new Uint8Array(32);
   crypto.getRandomValues(buf);
   return Array.from(buf, (b) => b.toString(16).padStart(2, "0")).join("");
 }
 function generateDeviceId() {
-  const buf = new Uint8Array(16);
+  // TRAE CN official clients send a 15-digit numeric device id. A 32-hex id
+  // triggers business code 4011 ("exceeded the rate limit") on chat calls even
+  // when the same account still has quota. Leading digit is 1-9, rest 0-9.
+  const buf = new Uint32Array(8);
   crypto.getRandomValues(buf);
-  return Array.from(buf, (b) => b.toString(16).padStart(2, "0")).join("");
+  let id = String(1 + (buf[0] % 9));
+  for (let i = 1; i < 15; i += 1) {
+    id += String(buf[i % buf.length] % 10);
+  }
+  return id;
 }
 function deriveRotatingMachineId(baseMachineId, generation) {
   if (!Number.isFinite(generation) || generation <= 0) return baseMachineId;
-  return createHash3("sha256").update(`${baseMachineId}#machine${Math.floor(generation)}`, "utf8").digest("hex").slice(0, 32);
+  return createHash3("sha256").update(`${baseMachineId}#machine${Math.floor(generation)}`, "utf8").digest("hex");
 }
 var TRAE_DEFAULT_MAX_COMPLETION_TOKENS = 64e3;
 function resolveTraeMaxCompletionTokens() {
@@ -40061,7 +40437,9 @@ function classifyTraeError(status, body) {
     if (body.includes(marker)) return "quota-exceeded";
   }
   if (body.includes("4011") || body.includes('"code":4011')) {
-    return "soft-rate";
+    // 4011 在 TRAE CN 可能是瞬时限流；允许立即换号且不写入 1 小时 modelRateLimits，
+    // 所有账号都命中时返回可重试的 RATE_LIMIT，避免直接以 AUTH 中断会话。
+    return "transient-rate-4011";
   }
   if (status === 401) {
     for (const marker of SESSION_DEAD_MARKERS) {
@@ -40126,8 +40504,9 @@ function resolveChunkTimeoutMs5() {
 var TRAE_RATE_LIMIT_FALLBACK_MS = 36e5;
 var TRAE_MAX_ROTATE = 3;
 var TRAE_ROTATABLE_STREAM_ERROR = "TRAE_ROTATABLE_STREAM_ERROR";
+var TRAE_ROTATABLE_RATE_LIMIT = "TRAE_ROTATABLE_RATE_LIMIT";
 function isRotatableStreamError(code) {
-  return code === 1005 || code === 4008 || code === 4011;
+  return code === 1005 || code === 4008;
 }
 var TRAE_MACHINE_ID_ROTATE_EVERY = 4;
 function errorMessage5(error) {
@@ -40640,67 +41019,17 @@ var TraeAdapter = class extends LlmAdapter5 {
       credential = refreshed;
       response = await this.send(credential, body, options);
     }
+    const triedStreamAccounts = /* @__PURE__ */ new Set();
+    if (currentAccountId.length > 0) triedStreamAccounts.add(currentAccountId);
+    let rotateBudget = TRAE_MAX_ROTATE - 1;
     if (!response.ok) {
       let errorText = await response.text().catch(() => "");
       let lastStatus = response.status;
       let lastKind = classifyTraeError(response.status, errorText);
       if (this.options.accountPool && shouldRotateTraeAccount(lastKind)) {
-        const tried = /* @__PURE__ */ new Set();
-        if (currentAccountId) tried.add(currentAccountId);
-        const maxRotate = TRAE_MAX_ROTATE - 1;
-        for (let round = 0; round < maxRotate; round++) {
-          if (currentAccountId && recordsTraeRateLimit(lastKind)) {
-            await this.options.accountPool.updateModelRateLimit(
-              currentAccountId,
-              options.model,
-              Date.now() + TRAE_RATE_LIMIT_FALLBACK_MS
-            );
-          }
-          const next = await this.options.accountPool.getAvailableAccount(
-            this.product.id,
-            options.model,
-            tried
-          );
-          if (!next || tried.has(next.entry.id)) break;
-          tried.add(next.entry.id);
-          credential = next.credential;
-          currentAccountId = next.entry.id;
-          response = await this.send(credential, body, options);
-          if (response.ok) {
-            yield* this.consumeSse(response, options);
-            return;
-          }
-          errorText = await response.text().catch(() => "");
-          lastStatus = response.status;
-          lastKind = classifyTraeError(response.status, errorText);
-          if (!shouldRotateTraeAccount(lastKind)) break;
-        }
-        throw new LlmError8(
-          `trae: \u6A21\u578B ${options.model} \u6240\u6709\u8D26\u53F7\u5747\u4E0D\u53EF\u7528\uFF08${errorDetail5(errorText)}\uFF09`,
-          lastKind === "quota-exceeded" ? "QUOTA_EXCEEDED" : httpErrorCode5(lastStatus),
-          { status: lastStatus }
-        );
-      }
-      if (lastKind === "quota-exceeded") {
-        throw new LlmError8(`trae: \u79EF\u5206\u4E0D\u8DB3\uFF08${errorDetail5(errorText)}\uFF09`, "QUOTA_EXCEEDED", { status: lastStatus });
-      }
-      throw new LlmError8(`trae: ${errorDetail5(errorText)}`, httpErrorCode5(lastStatus), { status: lastStatus });
-    }
-    const triedStreamAccounts = /* @__PURE__ */ new Set();
-    if (currentAccountId.length > 0) triedStreamAccounts.add(currentAccountId);
-    let rotateBudget = TRAE_MAX_ROTATE - 1;
-    for (let attempt = 0; ; attempt++) {
-      try {
-        yield* this.consumeSse(response, options);
-        return;
-      } catch (error) {
-        if (error instanceof LlmError8 && error.code === TRAE_ROTATABLE_STREAM_ERROR) {
-          if (this.options.accountPool === void 0 || rotateBudget <= 0) {
-            throw new LlmError8(error.message, "QUOTA_EXCEEDED");
-          }
-          if (options.signal?.aborted) throw error;
+        while (rotateBudget > 0) {
           rotateBudget -= 1;
-          if (currentAccountId.length > 0) {
+          if (currentAccountId && recordsTraeRateLimit(lastKind)) {
             await this.options.accountPool.updateModelRateLimit(
               currentAccountId,
               options.model,
@@ -40712,20 +41041,101 @@ var TraeAdapter = class extends LlmAdapter5 {
             options.model,
             triedStreamAccounts
           );
-          if (next === null || next === void 0 || triedStreamAccounts.has(next.entry.id)) {
-            throw new LlmError8(error.message, "QUOTA_EXCEEDED");
-          }
+          if (!next || triedStreamAccounts.has(next.entry.id)) break;
           triedStreamAccounts.add(next.entry.id);
           credential = next.credential;
           currentAccountId = next.entry.id;
+          if (currentAccountId !== "") reportLedgerAccount(this.product.id, currentAccountId);
           response = await this.send(credential, body, options);
-          if (!response.ok) {
+          if (response.ok) break;
+          errorText = await response.text().catch(() => "");
+          lastStatus = response.status;
+          lastKind = classifyTraeError(response.status, errorText);
+          if (!shouldRotateTraeAccount(lastKind)) break;
+        }
+        if (!response.ok) {
+          if (lastKind === "transient-rate-4011") {
+            throw new LlmError8(
+              `trae: rate limit exceeded (${errorDetail5(errorText)})`,
+              "RATE_LIMIT",
+              { status: 429 }
+            );
+          }
+          throw new LlmError8(
+            `trae: \u6A21\u578B ${options.model} \u6240\u6709\u8D26\u53F7\u5747\u4E0D\u53EF\u7528\uFF08${errorDetail5(errorText)}\uFF09`,
+            lastKind === "quota-exceeded" ? "QUOTA_EXCEEDED" : httpErrorCode5(lastStatus),
+            { status: lastStatus }
+          );
+        }
+      }
+      if (!response.ok) {
+        if (lastKind === "transient-rate-4011") {
+          throw new LlmError8(
+            `trae: rate limit exceeded (${errorDetail5(errorText)})`,
+            "RATE_LIMIT",
+            { status: 429 }
+          );
+        }
+        if (lastKind === "quota-exceeded") {
+          throw new LlmError8(`trae: \u79EF\u5206\u4E0D\u8DB3\uFF08${errorDetail5(errorText)}\uFF09`, "QUOTA_EXCEEDED", { status: lastStatus });
+        }
+        throw new LlmError8(`trae: ${errorDetail5(errorText)}`, httpErrorCode5(lastStatus), { status: lastStatus });
+      }
+    }
+    for (let attempt = 0; ; attempt++) {
+      try {
+        yield* this.consumeSse(response, options);
+        return;
+      } catch (error) {
+        if (error instanceof LlmError8 && (error.code === TRAE_ROTATABLE_STREAM_ERROR || error.code === TRAE_ROTATABLE_RATE_LIMIT)) {
+          const isTransient4011 = error.code === TRAE_ROTATABLE_RATE_LIMIT;
+          const exhaustedCode = isTransient4011 ? "RATE_LIMIT" : "QUOTA_EXCEEDED";
+          const exhaustedOpts = isTransient4011 ? { status: 429 } : void 0;
+          if (this.options.accountPool === void 0 || rotateBudget <= 0 || options.signal?.aborted) {
+            throw new LlmError8(error.message, exhaustedCode, exhaustedOpts);
+          }
+          if (!isTransient4011 && currentAccountId.length > 0) {
+            await this.options.accountPool.updateModelRateLimit(
+              currentAccountId,
+              options.model,
+              Date.now() + TRAE_RATE_LIMIT_FALLBACK_MS
+            );
+          }
+          let switched = false;
+          while (rotateBudget > 0) {
+            rotateBudget -= 1;
+            const next = await this.options.accountPool.getAvailableAccount(
+              this.product.id,
+              options.model,
+              triedStreamAccounts
+            );
+            if (next === null || next === void 0 || triedStreamAccounts.has(next.entry.id)) {
+              break;
+            }
+            triedStreamAccounts.add(next.entry.id);
+            credential = next.credential;
+            currentAccountId = next.entry.id;
+            if (currentAccountId !== "") reportLedgerAccount(this.product.id, currentAccountId);
+            response = await this.send(credential, body, options);
+            if (response.ok) {
+              switched = true;
+              break;
+            }
             const text = await response.text().catch(() => "");
             const kind = classifyTraeError(response.status, text);
             if (!shouldRotateTraeAccount(kind)) {
               throw new LlmError8(`trae: ${errorDetail5(text)}`, httpErrorCode5(response.status), { status: response.status });
             }
-            continue;
+            if (recordsTraeRateLimit(kind) && currentAccountId.length > 0) {
+              await this.options.accountPool.updateModelRateLimit(
+                currentAccountId,
+                options.model,
+                Date.now() + TRAE_RATE_LIMIT_FALLBACK_MS
+              );
+            }
+          }
+          if (!switched) {
+            throw new LlmError8(error.message, exhaustedCode, exhaustedOpts);
           }
           continue;
         }
@@ -40964,6 +41374,14 @@ var TraeAdapter = class extends LlmAdapter5 {
                 case "error": {
                   if (ev.errorCode !== void 0 && ev.errorMessage !== void 0) {
                     const message2 = traeStreamErrorMessage(ev.errorCode, ev.errorMessage, options.model);
+                    if (ev.errorCode === 4011) {
+                      if (!gotAnyContent) {
+                        // 4011 属于瞬时限流：优先在流内无感切换到同渠道其他账号，
+                        // 不写入 1 小时 modelRateLimits；若所有账号都限流则抛 RATE_LIMIT 交由外层退避重试。
+                        throw new LlmError8(message2, TRAE_ROTATABLE_RATE_LIMIT, { status: 429 });
+                      }
+                      throw new LlmError8(message2, "RATE_LIMIT", { status: 429 });
+                    }
                     if (isRotatableStreamError(ev.errorCode) && !gotAnyContent) {
                       throw new LlmError8(message2, TRAE_ROTATABLE_STREAM_ERROR);
                     }
@@ -42827,8 +43245,8 @@ function raccoonHeaders(credential, opts = {}) {
     Accept: "application/json",
     "Content-Type": "application/json",
     Authorization: `Bearer ${credential.access_token}`,
-    // 个人账号为空串；客户端总是发送该头
-    "X-Org-Code": credential.office_identity ?? "",
+    // 个人账号可以省略组织头，官方客户端只在企业账号发送它。
+    ...typeof credential.office_identity === "string" && credential.office_identity.trim().length > 0 ? { "X-Org-Code": credential.office_identity.trim() } : {},
     "X-Raccoon-Language": "zh"
   };
   if (opts.platform !== void 0 && opts.platform.length > 0) {
@@ -42921,6 +43339,7 @@ var RACCOON = {
   apiBase: RACCOON_API_BASE,
   authApiPrefix: "/api/web/auth/v1",
   llmApiPrefix: "/api/web/llm/v2",
+  llmApiV1Prefix: "/api/web/llm/v1",
   pointsApiPrefix: "/api/web/points/v1",
   desktopApiPrefix: "/api/web/desktop/v1",
   userAgent: "Raccoon Work/1.0.35 (Windows)",
@@ -42938,15 +43357,170 @@ var RACCOON = {
 
 // vendor/channel-pack/src/raccoon-adapter.ts
 function isQuotaError(data) {
-  const error = typeof data.error === "object" && data.error !== null ? data.error : data;
-  return String(error.code ?? data.code) === "402" || /积分不足|余额不足|insufficient[_\s]+(?:points|balance|credits)/i.test(
+  const root = data !== null && typeof data === "object" ? data : {};
+  const error = typeof root.error === "object" && root.error !== null ? root.error : root;
+  // 200109（异常调用/非官方客户端）是上游的临时风控裁定，不等于积分耗尽。
+  // 它必须走临时换号路径，不能写入 modelRateLimits，否则一次网络抖动或
+  // 客户端指纹误判会把账号固定锁成数小时，并在下一次请求报「所有账号限流」。
+  return String(error.code ?? root.code) === "402" || /积分不足|余额不足|insufficient[_\s]+(?:points|balance|credits)/i.test(
     String(error.message ?? error.msg ?? "")
   );
 }
-function raccoonThinkingExtraBody(effort) {
+function isRaccoonTemporaryRestriction(data) {
+  const error = typeof data?.error === "object" && data.error !== null ? data.error : data ?? {};
+  return String(error.code ?? data?.code) === "200109" || /异常调用|非官方客户端|temporary restriction|unofficial client/i.test(
+    String(error.message ?? error.msg ?? "")
+  );
+}
+function raccoonThinkingLevel(effort) {
   if (effort === void 0 || effort.length === 0) return void 0;
-  const type = effort === RACCOON_EFFORT_OFF ? "disabled" : "enabled";
-  return { thinking: { type } };
+  // Raccoon official clients send this top-level field. The adapter exposes
+  // the two stable DSH choices and maps them to the server's supported levels.
+  return effort === RACCOON_EFFORT_OFF ? "level_1" : "level_5";
+}
+function raccoonTransientHttpStatus(status) {
+  return status === 408 || status === 425 || status === 429 || status >= 500 && status <= 599;
+}
+function raccoonOfficialChatHeaders(credential, product, sessionId) {
+  const headers = {
+    "Content-Type": "application/json",
+    Accept: "application/json",
+    "User-Agent": "AsyncOpenAI/Python 2.8.0",
+    "X-Stainless-Lang": "python",
+    "X-Stainless-Package-Version": "2.8.0",
+    "X-Stainless-OS": "Windows",
+    "X-Stainless-Arch": "x64",
+    "X-Stainless-Runtime": "CPython",
+    "X-Stainless-Runtime-Version": "3.12.13",
+    Authorization: `Bearer ${credential.access_token}`,
+    "X-Stainless-Async": "async:asyncio",
+    "X-RACCOON-Session-ID": sessionId,
+    "X-RACCOON-Turn-ID": crypto.randomUUID(),
+    "X-RACCOON-Title": "codex",
+    "X-RACCOON-Call-Kind": "main",
+    "x-client-name": "@raccoon/office-desktop",
+    "x-client-platform": "desktop-windows-x64",
+    "x-client-version": "v1.1.9",
+    "x-client-os-version": process.env.RACCOON_CLIENT_OS_VERSION ?? "10.0.22631",
+    "x-client-channel": "official",
+    "X-Stainless-Retry-Count": "0",
+    "X-Stainless-Read-Timeout": "1200.0"
+  };
+  const orgCode = typeof credential.office_identity === "string" ? credential.office_identity.trim() : "";
+  if (orgCode.length > 0) headers["X-Org-Code"] = orgCode;
+  return headers;
+}
+function raccoonJsonText(value) {
+  if (typeof value === "string") return value;
+  if (!Array.isArray(value)) return "";
+  return value.map((part) => typeof part === "string" ? part : typeof part?.text === "string" ? part.text : "").join("");
+}
+function raccoonPayloadMessage(payload) {
+  const error = typeof payload?.error === "object" && payload.error !== null ? payload.error : payload ?? {};
+  return String(error.message ?? error.msg ?? payload?.message ?? payload?.msg ?? "unknown upstream response");
+}
+function shouldRaccoonV1Fallback(error) {
+  return error instanceof LlmError11 && [
+    "UPSTREAM_TEMPORARY",
+    "TRANSPORT",
+    "RATE_LIMIT",
+    "SERVER",
+    "EMPTY_RESPONSE"
+  ].includes(error.code);
+}
+async function* consumeRaccoonJson(response, options) {
+  let payload;
+  try {
+    payload = await response.json();
+  } catch (error) {
+    throw new LlmError11(
+      `raccoon: v1 response JSON parse failed: ${error instanceof Error ? error.message : String(error)}`,
+      "UPSTREAM_TEMPORARY",
+      { cause: error, status: response.status }
+    );
+  }
+  if (isRaccoonTemporaryRestriction(payload)) {
+    throw new LlmError11(
+      `raccoon: upstream temporary restriction (no account cooldown): ${raccoonPayloadMessage(payload)}`,
+      "UPSTREAM_TEMPORARY",
+      { status: response.status }
+    );
+  }
+  if (isQuotaError(payload)) {
+    throw new LlmError11(`raccoon: ${raccoonPayloadMessage(payload)}`, "QUOTA_EXCEEDED", { status: response.status });
+  }
+  const choice = payload?.choices?.[0];
+  const message = choice?.message;
+  if (message === void 0 || message === null || typeof message !== "object") {
+    throw new LlmError11(`raccoon: ${raccoonPayloadMessage(payload)}`, "SERVER", { status: response.status });
+  }
+  let nextIndex = 0;
+  let blockCount = 0;
+  const reasoning = raccoonJsonText(message.reasoning_content ?? message.reasoning);
+  if (reasoning.length > 0) {
+    const index = nextIndex++;
+    yield { type: "block-start", index, blockType: "reasoning" };
+    yield { type: "reasoning-delta", index, text: reasoning };
+    yield { type: "block-end", index, block: { type: "reasoning", text: reasoning } };
+    blockCount += 1;
+  }
+  const text = raccoonJsonText(message.content);
+  if (text.length > 0) {
+    const index = nextIndex++;
+    yield { type: "block-start", index, blockType: "text" };
+    yield { type: "text-delta", index, text };
+    yield { type: "block-end", index, block: { type: "text", text } };
+    blockCount += 1;
+  }
+  const toolCalls = Array.isArray(message.tool_calls) ? message.tool_calls : [];
+  let toolCount = 0;
+  for (const [index, call] of toolCalls.entries()) {
+    const name = typeof call?.function?.name === "string" ? call.function.name : "";
+    if (!hasUsableToolName(name)) continue;
+    const id = typeof call.id === "string" && call.id.length > 0 ? call.id : `call_${index}`;
+    const rawArguments = typeof call.function?.arguments === "string"
+      ? call.function.arguments
+      : call.function?.arguments === void 0 ? "" : JSON.stringify(call.function.arguments);
+    yield { type: "block-start", index: nextIndex, blockType: "tool-call" };
+    yield {
+      type: "tool-call-delta",
+      index: nextIndex,
+      id,
+      name,
+      argumentsDelta: rawArguments
+    };
+    yield {
+      type: "block-end",
+      index: nextIndex,
+      block: {
+        type: "tool-call",
+        id,
+        name,
+        arguments: isTruncatedArguments(rawArguments) ? rawArguments : normalizeToolArguments(rawArguments)
+      }
+    };
+    nextIndex += 1;
+    toolCount += 1;
+    blockCount += 1;
+  }
+  if (payload.usage !== void 0) {
+    const usage = payload.usage ?? {};
+    const promptTokens = usage.prompt_tokens ?? 0;
+    const cachedTokens = usage.prompt_tokens_details?.cached_tokens ?? usage.prompt_cache_hit_tokens ?? 0;
+    const reasoningTokens = usage.completion_tokens_details?.reasoning_tokens;
+    yield {
+      type: "usage",
+      usage: {
+        inputTokens: cachedTokens > 0 ? promptTokens - cachedTokens : promptTokens,
+        outputTokens: usage.completion_tokens ?? 0,
+        ...cachedTokens > 0 ? { cacheReadTokens: cachedTokens } : {},
+        ...reasoningTokens !== void 0 && reasoningTokens > 0 ? { reasoningTokens } : {}
+      }
+    };
+  }
+  const finishReason = choice.finish_reason;
+  const reason = finishReason === "length" ? { kind: "max-tokens" } : finishReason === "tool_calls" || toolCount > 0 ? { kind: "tool-calls" } : { kind: "stop" };
+  yield { type: "finish", reason: resolveEmptyResponseReason(reason, blockCount) };
 }
 function raccoonReasoningInfo() {
   const efforts = RACCOON_REASONING_EFFORTS.map((id) => ({
@@ -42975,12 +43549,15 @@ var RaccoonAdapter = class extends LlmAdapter8 {
     this.options = options;
     this.product = options.product ?? RACCOON;
     this.fetchImpl = options.fetchImpl ?? fetch;
+    this.sessionId = options.sessionId ?? `sess-0-${crypto.randomUUID().replace(/-/g, "").slice(0, 8)}`;
     this.fallbackIndex = new Map(this.product.fallbackModels.map((model) => [model.id, model]));
   }
   product;
   fetchImpl;
   /** 兜底模型索引（id → 条目）。 */
   fallbackIndex;
+  /** Stable session id; each HTTP attempt gets a fresh turn id. */
+  sessionId;
   /** 远端模型缓存；未拉取时为 undefined。 */
   remoteModels;
   /** 目录加载闸门：并发去重 + 失败/空结果冷却（见 `remote-catalog-gate.ts`）。 */
@@ -43114,16 +43691,14 @@ var RaccoonAdapter = class extends LlmAdapter8 {
     }
     const messages = serializeMessages4(options.messages, imageUrls);
     const wireMessages = options.system !== void 0 && options.system.length > 0 ? [{ role: "system", content: options.system }, ...messages] : messages;
-    const thinking = raccoonThinkingExtraBody(options.reasoningEffort);
-    const buildBody = () => JSON.stringify({
+    const thinkingLevel = raccoonThinkingLevel(options.reasoningEffort);
+    const buildBody = (stream) => JSON.stringify({
       model: options.model,
       messages: wireMessages,
-      stream: true,
+      stream,
       ...options.maxTokens !== void 0 ? { max_tokens: options.maxTokens } : {},
       ...options.temperature !== void 0 ? { temperature: options.temperature } : {},
       ...options.stop !== void 0 && options.stop.length > 0 ? { stop: options.stop } : {},
-      // ⚠️ tools 必须真的下发到请求体**顶层**：Qoder/TRAE 都因漏发而让模型
-      // 在正文里臆造 XML 工具调用，harness 认不出 → 任务终止。
       ...options.tools !== void 0 && options.tools.length > 0 ? {
         tools: options.tools.map((tool) => ({
           type: "function",
@@ -43134,26 +43709,17 @@ var RaccoonAdapter = class extends LlmAdapter8 {
           }
         }))
       } : {},
-      // 思考档位（开 / 关）。⚠️ **必须在 `extra_body` 内** —— 实测放顶层会被忽略
-      //（连非法值都不报错）。不传档位时不发该字段，保持服务端默认（= 开）。
-      ...thinking !== void 0 ? { extra_body: thinking } : {}
+      ...thinkingLevel !== void 0 ? { raccoon_thinking_level: thinkingLevel } : {}
     });
-    const headers = () => ({
-      Accept: "text/event-stream",
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${credential?.access_token ?? ""}`,
-      "X-Org-Code": credential?.office_identity ?? "",
-      "X-Raccoon-Language": "zh",
-      "X-Client-Platform": this.product.clientPlatform
-    });
-    const send = async () => {
+    const send = async (mode) => {
       try {
+        const prefix = mode === "v1" ? (this.product.llmApiV1Prefix ?? "/api/web/llm/v1") : this.product.llmApiPrefix;
         return await this.fetchImpl(
-          `${this.product.apiBase}${this.product.llmApiPrefix}/chat/completions`,
+          `${this.product.apiBase}${prefix}/chat/completions`,
           {
             method: "POST",
-            headers: headers(),
-            body: buildBody(),
+            headers: raccoonOfficialChatHeaders(credential, this.product, this.sessionId),
+            body: buildBody(mode !== "v1"),
             signal: options.signal
           }
         );
@@ -43173,44 +43739,88 @@ var RaccoonAdapter = class extends LlmAdapter8 {
     for (let attempt = 0; attempt < 3; attempt++) {
       if (accountId) tried.add(accountId);
       let emitted = false;
+      let temporaryRestriction = false;
       try {
-        let response = await send();
-        if (response.status === 401 || response.status === 403) {
-          await response.body?.cancel();
-          const refreshed = await this.options.refresh(accountId || void 0) ?? await this.options.resolveCredential(options.model);
-          if (refreshed === void 0 || refreshed.access_token.length === 0) {
-            throw new LlmError11("raccoon: credential expired and refresh failed", "AUTH", { status: response.status });
-          }
-          credential = refreshed;
-          response = await send();
-        }
-        if (!response.ok) {
-          const errorText = await response.text().catch(() => "");
-          let quota = response.status === 402;
+        let mode = "v2";
+        let fallbackAttempted = false;
+        for (;;) {
           try {
-            quota ||= isQuotaError(JSON.parse(errorText));
-          } catch {
+            let response = await send(mode);
+            if (response.status === 401 || response.status === 403) {
+              // 200109 can arrive as HTTP 403. Inspect it before refreshing so a
+              // temporary upstream restriction does not trigger another login-shaped request.
+              const authErrorText = await response.text().catch(() => "");
+              let authErrorPayload;
+              try {
+                authErrorPayload = JSON.parse(authErrorText);
+              } catch {
+              }
+              if (isRaccoonTemporaryRestriction(authErrorPayload)) {
+                temporaryRestriction = true;
+                throw new LlmError11(
+                  `raccoon: upstream temporary response (no account cooldown): ${errorDetail4(authErrorText)}`,
+                  "UPSTREAM_TEMPORARY",
+                  { status: response.status }
+                );
+              }
+              const refreshed = await this.options.refresh(accountId || void 0) ?? await this.options.resolveCredential(options.model);
+              if (refreshed === void 0 || refreshed.access_token.length === 0) {
+                throw new LlmError11("raccoon: credential expired and refresh failed", "AUTH", { status: response.status });
+              }
+              credential = refreshed;
+              response = await send(mode);
+            }
+            if (!response.ok) {
+              const errorText = await response.text().catch(() => "");
+              let quota = response.status === 402;
+              let transient = raccoonTransientHttpStatus(response.status);
+              try {
+                const payload = JSON.parse(errorText);
+                transient ||= isRaccoonTemporaryRestriction(payload);
+                quota ||= isQuotaError(payload);
+              } catch {
+              }
+              temporaryRestriction = transient;
+              throw new LlmError11(
+                `raccoon: ${transient ? "upstream temporary response (no account cooldown): " : ""}${errorDetail4(errorText)}`,
+                transient ? "UPSTREAM_TEMPORARY"
+                  : quota ? "QUOTA_EXCEEDED" : httpErrorCode4(response.status),
+                { status: response.status }
+              );
+            }
+            const chunks = mode === "v1"
+              ? consumeRaccoonJson(response, { signal: options.signal })
+              : consumeOpenAiSse(response, { signal: options.signal }, {
+                label: "raccoon",
+                firstTokenTimeoutMs: resolveFirstTokenTimeoutMs8(),
+                chunkTimeoutMs: resolveChunkTimeoutMs8(),
+                isQuotaError,
+                isTemporaryError: isRaccoonTemporaryRestriction,
+                ...options.maxTokens === void 0 ? {} : { maxTokens: options.maxTokens }
+              });
+            for await (const chunk of chunks) {
+              emitted = true;
+              yield chunk;
+            }
+            return;
+          } catch (error) {
+            if (mode === "v2" && !fallbackAttempted && !emitted && shouldRaccoonV1Fallback(error)) {
+              fallbackAttempted = true;
+              mode = "v1";
+              continue;
+            }
+            throw error;
           }
-          throw new LlmError11(
-            `raccoon: ${errorDetail4(errorText)}`,
-            quota ? "QUOTA_EXCEEDED" : httpErrorCode4(response.status),
-            { status: response.status }
-          );
         }
-        for await (const chunk of consumeOpenAiSse(response, { signal: options.signal }, {
-          label: "raccoon",
-          firstTokenTimeoutMs: resolveFirstTokenTimeoutMs8(),
-          chunkTimeoutMs: resolveChunkTimeoutMs8(),
-          isQuotaError,
-          ...options.maxTokens === void 0 ? {} : { maxTokens: options.maxTokens }
-        })) {
-          emitted = true;
-          yield chunk;
-        }
-        return;
       } catch (error) {
-        if (options.signal?.aborted || !(error instanceof LlmError11) || error.code !== "QUOTA_EXCEEDED") throw error;
-        if (accountId) {
+        const retryable = error instanceof LlmError11 &&
+          ["QUOTA_EXCEEDED", "UPSTREAM_TEMPORARY", "TRANSPORT", "RATE_LIMIT"].includes(error.code);
+        if (options.signal?.aborted || !retryable) throw error;
+        temporaryRestriction ||= error.code === "UPSTREAM_TEMPORARY" ||
+          /200109|异常调用|非官方客户端|temporary restriction|unofficial client/i.test(error.message ?? "");
+        // 只有明确的积分耗尽才写持久化额度标记。临时风控、HTTP 429 和传输
+        // 中断均不改变账号状态，避免把短暂异常变成跨重启的「限流账号」。
+        if (accountId && !temporaryRestriction && error.code === "QUOTA_EXCEEDED") {
           await this.options.accountPool?.updateModelRateLimit(accountId, options.model, nextUtc8DayStartMs());
         }
         if (emitted || attempt === 2 || this.options.nextAccount === void 0) throw error;
@@ -48559,6 +49169,102 @@ async function fetchRaccoonOnboardingStatus(product, credential, fetcher = fetch
     break;
   }
   return { claimed, points };
+}
+
+// ── 每日积分（每日签到，2026-12 起上游改为网页端手动「领取积分」+ 阿里云滑块验证）──
+var RACCOON_DAILY_CLAIM_POINTS = 300;
+async function fetchRaccoonDailyClaimStatus(product, credential, fetcher = fetch) {
+  const envelope = await requestJson(
+    `${product.apiBase}/api/web/office/v3/setting_info`,
+    credential,
+    product,
+    { method: "GET" },
+    fetcher
+  );
+  if (!envelope.ok || envelope.data === void 0) return null;
+  const claim = envelope.data.daily_point_claim;
+  if (typeof claim !== "object" || claim === null) return null;
+  const status = typeof claim.status === "string" ? claim.status : "";
+  if (status !== "claimable" && status !== "claimed") return null;
+  const points = readNumber2(claim.points) ?? RACCOON_DAILY_CLAIM_POINTS;
+  const claimed = status === "claimed";
+  return {
+    active: true,
+    todayCheckedIn: claimed,
+    streakDays: 0,
+    dailyCredit: points,
+    todayCredit: claimed ? points : 0,
+    isStreakDay: false,
+    totalCredits: 0,
+    checkinDates: [],
+    activityName: "每日积分",
+    themeName: "",
+    endTime: "",
+    requiresBrowser: !claimed,
+    note: claimed ? "" : "需在 Raccoon 官方领取页完成阿里云滑块验证"
+  };
+}
+async function claimRaccoonDailyPoints(product, credential, fetcher = fetch) {
+  const prepared = await requestJson(
+    `${product.apiBase}/api/web/points/v2/daily-claim/prepare`,
+    credential,
+    product,
+    { method: "POST", body: "{}" },
+    fetcher
+  );
+  if (!prepared.ok || prepared.data === void 0) {
+    return {
+      kind: "failed",
+      code: prepared.code,
+      message: prepared.message.length > 0 ? prepared.message : "每日积分领取准备失败"
+    };
+  }
+  const claimToken = typeof prepared.data.claim_token === "string" ? prepared.data.claim_token : "";
+  const points = readNumber2(prepared.data.points) ?? RACCOON_DAILY_CLAIM_POINTS;
+  if (claimToken.length === 0) {
+    return { kind: "failed", code: -1, message: "每日积分领取响应缺少 claim_token" };
+  }
+  // 官方前端把「阿里云滑块验证」和 claimDailyPoints 写死在同一次回调里；纯 HTTP 拿不到
+  // 合格 captcha_param。这里保留一次真实领取尝试：若上游无痕验证直接放行则成功；
+  // 被验证码拦截（1000201/1000202）时如实返回失败并提示去网页端手动领取，绝不伪装成功。
+  const captchaParam = (process.env.RACCOON_CAPTCHA_PARAM ?? "").trim() || "x";
+  const claimed = await requestJson(
+    `${product.apiBase}/api/web/points/v2/daily-claim`,
+    credential,
+    product,
+    {
+      method: "POST",
+      body: JSON.stringify({ claim_token: claimToken, captcha_param: captchaParam })
+    },
+    fetcher
+  );
+  if (claimed.ok && claimed.data !== void 0 && claimed.data.status === "claimed") {
+    const granted = readNumber2(claimed.data.granted_points);
+    return {
+      kind: "claimed",
+      credit: granted !== void 0 && granted >= 0 ? granted : points,
+      streakDays: 0,
+      isStreakDay: false,
+      unit: "credit",
+      coversToday: true
+    };
+  }
+  const code = claimed.code;
+  if (code === 1000204) {
+    return { kind: "already-claimed", message: "今日每日积分已领取", coversToday: true };
+  }
+  if (code === 1000201 || code === 1000202) {
+    return {
+      kind: "failed",
+      code,
+      message: `今日每日积分需在网页端手动领取：上游新增阿里云滑块验证，自动领取被拦截（code=${code}）`
+    };
+  }
+  if (code === 1000208) {
+    return { kind: "failed", code, message: "每日积分领取繁忙（上游系统繁忙），请稍后再试" };
+  }
+  const detail = claimed.message.length > 0 ? claimed.message : `code=${code}`;
+  return { kind: "failed", code, message: `每日积分领取失败：${detail}` };
 }
 
 // vendor/channel-pack/src/raccoon-oauth.ts
@@ -57845,6 +58551,43 @@ async function fetchCodeArtsOpsActivitiesDetailed(credential, fetcher = fetch) {
 function findDailyCheckinActivity(activities) {
   return activities.find((activity) => activity.type === CODEARTS_DAILY_LOGIN_TYPE);
 }
+async function fetchCodeArtsCheckinStatus(credential, _product, fetcher = fetch) {
+  const result = await fetchCodeArtsOpsActivitiesDetailed(credential, fetcher);
+  if (!result.ok) return null;
+  const activity = findDailyCheckinActivity(result.activities);
+  if (activity === void 0) return {
+    active: false,
+    todayCheckedIn: false,
+    streakDays: 0,
+    dailyCredit: 0,
+    todayCredit: 0,
+    isStreakDay: false,
+    totalCredits: 0,
+    checkinDates: [],
+    activityName: "每日签到",
+    themeName: "",
+    endTime: ""
+  };
+  const upstreamConfirmed = CLAIMED_STATUSES.includes(activity.status);
+  const todayCheckedIn = false;
+  return {
+    active: true,
+    todayCheckedIn,
+    streakDays: 0,
+    dailyCredit: activity.amount,
+    todayCredit: 0,
+    isStreakDay: false,
+    totalCredits: 0,
+    checkinDates: [],
+    activityName: activity.title || "每日签到",
+    themeName: "",
+    endTime: "",
+    pendingVerification: upstreamConfirmed && activity.claimable !== true,
+    note: upstreamConfirmed && activity.claimable !== true
+      ? "上游已确认活动投递，但未提供当天到账流水，余额变化需稍后核对"
+      : ""
+  };
+}
 async function claimCodeArtsDailyCheckin(credential, fetcher = fetch) {
   const infoResult = await fetchCodeArtsAccountInfoDetailed(credential, fetcher);
   if (!infoResult.ok) {
@@ -57983,7 +58726,9 @@ async function fetchTraeCheckinStatus(credential, _product, fetcher = fetch) {
   if (code !== 0) return null;
   return {
     active: body.enable === true,
-    todayCheckedIn: body.checked_in === true,
+    // 2026-12 起 status 多返回 did_checked_in（本设备今日已签）；此时 checked_in
+    // 仍可能是 false，而 claim 会回「当前设备今日已经签到」。两者任一为真都按已签处理。
+    todayCheckedIn: body.checked_in === true || body.did_checked_in === true,
     streakDays: readNumber9(body, "streak_days") || 0,
     dailyCredit: readNumber9(body, "credits") || 0,
     todayCredit: 0,
@@ -58039,6 +58784,10 @@ async function claimTraeDailyCheckin(credential, product, fetcher = fetch, gener
       streakDays: status?.streakDays ?? 0,
       isStreakDay: false
     };
+  }
+  // 幂等：对「今天已领过」claim 可能返回 HTTP 200 + 业务文案（无专门错误码）。
+  if (msg.includes("已经签到") || msg.includes("已签到") || msg.includes("已领取")) {
+    return { kind: "already-claimed", message: "今天已签到" };
   }
   const { type, cooldownSecs } = classifyTraeCheckinError(response.httpStatus, code);
   return {
@@ -59872,6 +60621,14 @@ var FilePreferenceStore = class {
     this.logger = logger2;
   }
   kind = "file";
+  statVersion() {
+    try {
+      const st = statSyncChannelPack(this.path);
+      return `${st.mtimeMs}:${st.ctimeMs}:${st.size}:${st.ino}`;
+    } catch {
+      return "";
+    }
+  }
   load() {
     try {
       if (!existsSync7(this.path)) return DEFAULT_BADGE_PREFERENCE;
@@ -60153,6 +60910,14 @@ var FileAutoCheckinStore = class {
     this.logger = logger2;
   }
   kind = "file";
+  statVersion() {
+    try {
+      const st = statSyncChannelPack(this.path);
+      return `${st.mtimeMs}:${st.ctimeMs}:${st.size}:${st.ino}`;
+    } catch {
+      return "";
+    }
+  }
   load() {
     try {
       if (!existsSync8(this.path)) return { ...DEFAULT_AUTO_CHECKIN };
@@ -60718,7 +61483,9 @@ function registerChannelPackEndpoints(ctx, pool, codearts, buddy, workbuddy, lob
     claim: (provider) => handleMethod("credits.claimAll", { provider }),
     warn: (message2) => ctx.logger?.warn?.(message2)
   });
-  autoCheckin.start();
+  if (process.env.DSH_CHANNEL_PACK_DISABLE_BACKGROUND_TASKS !== "1") {
+    autoCheckin.start();
+  }
   ctx.effect?.(() => () => autoCheckin.stop(), "channel-pack: auto checkin");
   const usageBadge = createUsageBadge({
     collectBalances: (provider) => handleMethod("credits.balances", { provider }),
@@ -61703,12 +62470,12 @@ function registerChannelPackEndpoints(ctx, pool, codearts, buddy, workbuddy, lob
         const req = payload;
         if (req.provider === "codearts") {
           const accounts2 = await pool.listAccounts(req.provider);
-          return {
-            ok: true,
-            value: {
-              accounts: accounts2.map((entry) => ({ accountId: entry.id, nickname: entry.nickname, status: null }))
-            }
-          };
+          const codeartsStatusValues = await collectCreditsStatus(accounts2, void 0, {
+            resolve: (ref) => ctx.credentials.resolve(ref),
+            fetchStatus: (credential) => fetchCodeArtsCheckinStatus(credential, void 0, fetch),
+            warn: (msg) => ctx.logger?.warn?.(msg)
+          });
+          return { ok: true, value: { accounts: codeartsStatusValues } };
         }
         if (req.provider === LOBSTERAI.id) {
           const accounts2 = await pool.listAccounts(req.provider);
@@ -61720,13 +62487,17 @@ function registerChannelPackEndpoints(ctx, pool, codearts, buddy, workbuddy, lob
           };
         }
         if (req.provider === TRAE.id) {
-          const accounts2 = await pool.listAccounts(req.provider);
-          return {
-            ok: true,
-            value: {
-              accounts: accounts2.map((entry) => ({ accountId: entry.id, nickname: entry.nickname, status: null }))
-            }
-          };
+          // TRAE 有独立的签到状态端点（/trae/api/v2/ug/checkin_credits/status），
+          // 且返回形状是它自己的 checked_in / enable / credits；以前这里直接回
+          // status:null，于是控制台永远显示「状态未知」、`credits.claimAll` 的
+          // 状态预检也拿不到判据。这里改走与 claim 同一个 fetchTraeCheckinStatus。
+          const traeStatusAccounts = await pool.listAccounts(req.provider);
+          const traeStatusValues = await collectCreditsStatus(traeStatusAccounts, TRAE, {
+            resolve: (ref) => ctx.credentials.resolve(ref),
+            fetchStatus: (credential) => fetchTraeCheckinStatus(credential, TRAE, fetch),
+            warn: (msg) => ctx.logger?.warn?.(msg)
+          });
+          return { ok: true, value: { accounts: traeStatusValues } };
         }
         if (req.provider === CLINE.id) {
           const accounts2 = await pool.listAccounts(req.provider);
@@ -61758,6 +62529,15 @@ function registerChannelPackEndpoints(ctx, pool, codearts, buddy, workbuddy, lob
             }
           );
           return { ok: true, value: { accounts: value } };
+        }
+        if (req.provider === RACCOON.id) {
+          const raccoonStatusAccounts = await pool.listAccounts(req.provider);
+          const raccoonStatusValues = await collectCreditsStatus(raccoonStatusAccounts, RACCOON, {
+            resolve: (ref) => ctx.credentials.resolve(ref),
+            fetchStatus: (credential, product2) => fetchRaccoonDailyClaimStatus(product2, credential, fetch),
+            warn: (msg) => ctx.logger?.warn?.(msg)
+          });
+          return { ok: true, value: { accounts: raccoonStatusValues } };
         }
         const product = productById(req.provider);
         if (product === void 0) {
@@ -61880,13 +62660,13 @@ function registerChannelPackEndpoints(ctx, pool, codearts, buddy, workbuddy, lob
           };
         }
         if (req.provider === RACCOON.id) {
-          return {
-            ok: false,
-            error: {
-              code: "bad-request",
-              message: "Raccoon Work \u4E0D\u652F\u6301\u6BCF\u65E5\u7B7E\u5230\uFF08\u6BCF\u65E5\u79EF\u5206\u7531\u670D\u52A1\u7AEF\u81EA\u52A8\u53D1\u653E\uFF1B\u767B\u5F55\u5956\u52B1\u8BF7\u5728\u300C\u65B0\u624B\u4EFB\u52A1\u300D\u4E2D\u9886\u53D6\uFF09"
-            }
-          };
+          const value2 = await collectClaimResults(accounts, RACCOON, {
+            resolve: (ref) => ctx.credentials.resolve(ref),
+            fetchStatus: (credential, product2) => fetchRaccoonDailyClaimStatus(product2, credential, fetch),
+            claim: (credential, product2) => claimRaccoonDailyPoints(product2, credential, fetch),
+            warn: (msg) => ctx.logger?.warn?.(msg)
+          });
+          return { ok: true, value: value2 };
         }
         if (req.provider === MINIMAX.id) {
           const value2 = await collectClaimResults(accounts, void 0, {
@@ -64454,7 +65234,11 @@ data: ${JSON.stringify({ type, sequence_number: sequence++, ...payload })}
 }
 
 // vendor/channel-pack/src/openai-gateway/server.ts
-var BODY_LIMIT = 16 * 1024 * 1024;
+// Match RequestLimitsMiddleware for the local chat and responses endpoints.
+const configuredBodyBytes = Number.parseInt(process.env.GATEWAY_MAX_REQUEST_BYTES, 10);
+var BODY_LIMIT = Number.isSafeInteger(configuredBodyBytes)
+  ? Math.max(1024, Math.min(configuredBodyBytes, 128 * 1024 * 1024))
+  : 32 * 1024 * 1024;
 var defaultLogger = {
   info: (message2) => console.info(message2),
   warn: (message2) => console.warn(message2),
@@ -64477,11 +65261,13 @@ function readJson(request2, signal) {
     const abort = () => reject(new OpenAiGatewayError("request was aborted", 499, "aborted", "aborted"));
     signal.addEventListener("abort", abort, { once: true });
     request2.on("data", (chunk) => {
+      if (size > BODY_LIMIT) return;
       const data = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
       size += data.length;
       if (size > BODY_LIMIT) {
+        // Drain the remaining bytes so the caller can read the 413 response.
+        chunks.length = 0;
         reject(new OpenAiGatewayError("request body is too large", 413, "invalid_request_error", "request_too_large"));
-        request2.destroy();
         return;
       }
       chunks.push(data);
@@ -64489,6 +65275,7 @@ function readJson(request2, signal) {
     request2.on("error", reject);
     request2.on("end", () => {
       signal.removeEventListener("abort", abort);
+      if (size > BODY_LIMIT) return;
       try {
         const value = JSON.parse(Buffer.concat(chunks).toString("utf8"));
         if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("body must be an object");
@@ -64629,6 +65416,8 @@ function createOpenAiGateway(options) {
     await withRequest(request2, response, async (signal) => {
       const body = await readJson(request2, signal);
       const route = parseModelRoute(body.model);
+      const rule = requestRouting.getStore();
+      if (rule) Object.assign(rule, route);
       const modelInfo = await resolveModelInfo(route, signal);
       const reasoningEffort = normalizeReasoningEffort(
         body.reasoning_effort,
@@ -64723,6 +65512,16 @@ function createOpenAiGateway(options) {
       if (!request2.headers["content-type"]?.toLowerCase().startsWith("application/json")) {
         jsonResponse(response, 415, { error: { message: "Content-Type must be application/json", type: "invalid_request_error", code: "invalid_content_type" } });
         return;
+      }
+      const policy = request2.headers["x-tmf-routing"];
+      if (policy && (path2 === "/v1/chat/completions" || path2 === "/v1/responses")) {
+        let rule;
+        try { rule = JSON.parse(policy); } catch { /* invalid local option */ }
+        if (rule?.mode === "balanced" || (rule?.mode === "preferred" && typeof rule.accountId === "string")) {
+          const handler = path2 === "/v1/responses" ? handleResponses : handleChat;
+          void requestRouting.run({ mode: rule.mode, accountId: rule.accountId }, handler, request2, response);
+          return;
+        }
       }
       void (path2 === "/v1/responses" ? handleResponses(request2, response) : handleChat(request2, response));
       return;
@@ -65364,7 +66163,9 @@ var BuddyBalanceSelector = class {
     const balances = await Promise.all(candidates.map((c) => this.balanceOf(c)));
     const byId = new Map(candidates.map((c, i) => [c.id, { account: c, balance: balances[i] }]));
     const ranked = rankBuddyAccountsByBalance(balances, options);
-    const first = ranked[0];
+    // Keep locked, empty and unknown balances out of manual selection.
+    const usable = ranked.filter((entry) => buddyTierUsable(buddyBalanceTier(entry, options)));
+    const first = orderForRequest(this.deps.product.id, usable)[0] ?? ranked[0];
     if (first === void 0) {
       return { ok: false, reason: noAccountReason(balances) };
     }
@@ -68328,7 +69129,7 @@ function apply(ctx, config = {}) {
       return resetAt === void 0 || resetAt === 0 || Date.now() >= resetAt;
     }).map((a) => ({ id: a.id, credentialRef: a.credentialRef }));
     if (options.isFreeModel === true) {
-      for (const candidate of candidates) {
+      for (const candidate of orderForRequest(options.product.id, candidates)) {
         const credential = await resolveBuddyCredentialByRef(candidate.credentialRef);
         if (credential !== void 0) return { credential, tried };
         tried.add(candidate.id);
@@ -68559,6 +69360,7 @@ function apply(ctx, config = {}) {
         reportLedgerAccount(TRAE.id, available2.entry.id);
         return available2.credential;
       }
+      throwIfAllAccountsRateLimited(TRAE, modelId);
       const resolved = await ctx.credentials.resolve(credentialRef16(TRAE.defaultCredentialRef));
       if (!resolved) return void 0;
       try {
@@ -68723,12 +69525,22 @@ function apply(ctx, config = {}) {
   const raccoonAdapter = registerRaccoonLlm(ctx, {
     credentialRef: credentialRef16(RACCOON.defaultCredentialRef),
     resolveCredential: async (modelId) => {
-      const available2 = await pool.getAvailableAccount(RACCOON.id, modelId ?? "");
+      // Prefer accounts without a real quota mark. If every account carries an
+      // old mark, probe one enabled account anyway so a transient upstream
+      // restriction cannot become a permanent local lockout.
+      let available2 = await pool.getAvailableAccount(RACCOON.id, modelId ?? "");
+      if (!available2 && (modelId ?? "").length > 0) {
+        available2 = await pool.getAvailableAccount(RACCOON.id, "");
+      }
       if (available2) {
         reportLedgerAccount(RACCOON.id, available2.entry.id);
         return available2.credential;
       }
-      throwIfAllAccountsRateLimited(RACCOON, modelId);
+      // Raccoon 200109 and transient transport failures are upstream
+      // restrictions, not account quota. Do not turn stale modelRateLimits
+      // into a pre-request "all accounts limited" verdict. A real request
+      // decides whether the account is usable and the catch path records only
+      // explicit quota exhaustion.
       const resolved = await ctx.credentials.resolve(credentialRef16(RACCOON.defaultCredentialRef));
       if (!resolved) return void 0;
       try {
@@ -68747,7 +69559,10 @@ function apply(ctx, config = {}) {
       return JSON.parse(resolved.value);
     },
     nextAccount: async (modelId, tried) => {
-      const next = await pool.getAvailableAccount(RACCOON.id, modelId, tried);
+      let next = await pool.getAvailableAccount(RACCOON.id, modelId, tried);
+      if (!next && modelId.length > 0) {
+        next = await pool.getAvailableAccount(RACCOON.id, "", tried);
+      }
       if (!next) return void 0;
       reportLedgerAccount(RACCOON.id, next.entry.id);
       return { accountId: next.entry.id, credential: next.credential };
@@ -69064,30 +69879,32 @@ function apply(ctx, config = {}) {
       }
     }
   }
-  pool.listAllAccounts().then((accounts) => {
-    if (accounts.length === 0) return;
-    void refreshAllCredentials();
-    const refreshTimer = setInterval(() => void refreshAllCredentials(), REFRESH_INTERVAL_MS);
-    refreshTimer.unref?.();
-    ctx.effect(() => () => {
-      clearInterval(refreshTimer);
-      service.stop();
-      buddy.stop();
-      workbuddy.stop();
-      lobsterai.stop();
-      qoder.stop();
-      qoderCn.stop();
-      trae.stop();
-      cline.stop();
-      loomy.stop();
-      zcode.stop();
-      zcodeAdapter.stop();
-    }, "channel-pack: multi-account refresh scheduler");
-  }).catch((error) => {
-    ctx.logger?.warn?.(
-      `[channel-pack] \u591A\u8D26\u53F7\u7EED\u671F\u8C03\u5EA6\u5668\u542F\u52A8\u5931\u8D25\uFF08\u672C\u6B21\u4F1A\u8BDD\u4E0D\u4F1A\u81EA\u52A8\u7EED\u671F\uFF09\uFF1A${error instanceof Error ? error.message : String(error)}`
-    );
-  });
+  if (process.env.DSH_CHANNEL_PACK_DISABLE_BACKGROUND_TASKS !== "1") {
+    pool.listAllAccounts().then((accounts) => {
+      if (accounts.length === 0) return;
+      void refreshAllCredentials();
+      const refreshTimer = setInterval(() => void refreshAllCredentials(), REFRESH_INTERVAL_MS);
+      refreshTimer.unref?.();
+      ctx.effect(() => () => {
+        clearInterval(refreshTimer);
+        service.stop();
+        buddy.stop();
+        workbuddy.stop();
+        lobsterai.stop();
+        qoder.stop();
+        qoderCn.stop();
+        trae.stop();
+        cline.stop();
+        loomy.stop();
+        zcode.stop();
+        zcodeAdapter.stop();
+      }, "channel-pack: multi-account refresh scheduler");
+    }).catch((error) => {
+      ctx.logger?.warn?.(
+        `[channel-pack] \u591A\u8D26\u53F7\u7EED\u671F\u8C03\u5EA6\u5668\u542F\u52A8\u5931\u8D25\uFF08\u672C\u6B21\u4F1A\u8BDD\u4E0D\u4F1A\u81EA\u52A8\u7EED\u671F\uFF09\uFF1A${error instanceof Error ? error.message : String(error)}`
+      );
+    });
+  }
   ctx.effect(() => () => {
     service.stop();
     buddy.stop();

@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>turn-model-free · 号池控制台</title>
-<link rel="stylesheet" href="/assets/console.css?v=1.4.0">
+<link rel="stylesheet" href="/assets/console.css?v=raccoon-quota-20261219">
 </head>
 <body data-theme="paper">
 
@@ -49,7 +49,7 @@
 
 <div class="win">
 
-  <!-- 集成标题栏 -->
+  <!-- 网关状态和版本检查 -->
   <div class="titlebar">
     <div class="brand">
       <span class="brand-mark">t</span>
@@ -58,10 +58,10 @@
     </div>
     <div class="titlebar-spacer"></div>
     <div class="tb-status" id="tb-status"><i class="dot"></i><span>正在连接…</span></div>
-    <div class="win-controls">
-      <button class="win-btn" id="win-min" title="最小化">—</button>
-      <button class="win-btn" id="win-max" title="最大化">□</button>
-      <button class="win-btn close" id="win-close" title="关闭">✕</button>
+    <div class="update-actions">
+      <span id="update-status" role="status"></span>
+      <button class="btn slim primary" id="update-apply" type="button" hidden>升级并重启</button>
+      <button class="btn slim" id="check-update" type="button">检查更新</button>
     </div>
   </div>
 
@@ -124,8 +124,26 @@
             </svg>
             <input type="search" id="filter" placeholder="搜索账号…" autocomplete="off">
           </label>
+          <button class="btn" id="routing-open">使用优先</button>
           <button class="btn" id="probe-all">探活全部</button>
         </div>
+        <dialog id="routing-dialog" aria-labelledby="routing-title">
+          <form id="routing-form">
+            <h2 id="routing-title">账号使用优先</h2>
+            <label>渠道<select id="routing-provider"></select></label>
+            <label>使用策略<select id="routing-mode">
+              <option value="original">原有策略</option>
+              <option value="balanced">均衡轮流</option>
+              <option value="preferred">指定账号优先</option>
+            </select></label>
+            <label id="routing-choice">优先账号<select id="routing-account"></select></label>
+            <p id="routing-help" role="status"></p>
+            <div class="routing-actions">
+              <button type="button" class="btn" id="routing-cancel">取消</button>
+              <button type="submit" class="btn primary" id="routing-save">保存</button>
+            </div>
+          </form>
+        </dialog>
 
         <div class="due-banner" id="due-banner" hidden>
           <b id="due-text">配额已重置</b>
@@ -283,6 +301,6 @@
   </div>
 </div>
 
-<script type="module" src="/assets/console.mjs?v=1.4.0-login-fix"></script>
+<script type="module" src="/assets/console.mjs?v=20261220-fixes"></script>
 </body>
 </html>

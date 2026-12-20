@@ -1,24 +1,29 @@
 """Original channel-page RPC adapter. No credentials are returned to the UI."""
 
 import copy
+import hashlib
 import hmac
 import json
 import math
 import os
 import re
 import secrets
+import shutil
 import tempfile
 import time
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 from typing import Any
+from zipfile import BadZipFile
 
 import anyio
+import httpx
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 from fastapi.responses import HTMLResponse
 from html import escape
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from starlette.background import BackgroundTask
 
 from account_manager import AccountManager, PoolUnavailable, UpstreamFailure, _State
 from bridge_client import BridgeError, PackBridge
@@ -26,23 +31,206 @@ from config import Settings
 from antigravity_auth import AntigravityAuth, OAuthFailure, model_pool
 from plugin_gateway import PluginGateway, PluginGatewayError
 from protection import DispatchProtection, ProtectionBlocked
+import desktop_update
 
 router = APIRouter()
-# 已接入的渠道。`trae`（字节）与 `loomy`（讯飞）已下线：插件包里仍认得这两个
-# id，但登录与模型都不再可用，留在这里只会让渠道页出现点不通的条目。
+# 已接入的渠道。
+#
+# 2026-12-17 渠道调整：
+# - `cline`、`lobsterai` 已从渠道列表移除（不再出现在 /v1/models、provider.status
+#   与页面入口里；历史账号/凭据仍留在插件侧，不删除数据）。
+# - `trae`（字节 · TRAE 国内版 Lite 套餐）重新加入：插件包里有完整的登录、模型
+#   与签到实现（见 vendor/channel-pack/pack.js 的 TRAE 产品定义与 fetchTraeCheckinStatus）。
+# - `loomy`（讯飞）仍下线。
 #
 # `gemini_api` 是本机渠道：Google Generative Language 的官方 API Key，凭据与
 # 出站都在本进程，和插件里的 `gemini`（网页 Cookie 逆向）完全是两回事。它必须
 # 出现在 CHANNELS 里，否则 `/v1/models` 会把它过滤掉、渠道页也没有入口。
-CHANNELS = ("codearts", "buddy", "workbuddy", "lobsterai", "qoder", "qodercn",
-            "cline", "raccoon", "zcode", "minimax", "antigravity", "gemini_api")
-RETIRED_CHANNELS = ("trae", "loomy")
+CHANNELS = ("codearts", "buddy", "workbuddy", "qoder", "qodercn", "trae",
+            "raccoon", "zcode", "minimax", "antigravity", "gemini_api")
+RETIRED_CHANNELS = ("loomy",)
 # 本机持有的渠道（凭据在本进程，不转发给 pack.js）。写成集合而不是散落的
 # `!= "antigravity"` 判断：新增一个本机渠道时，漏改一处就会让它被当成插件渠道
 # 去调 bridge，页面表现为「账号消失了」或「操作失败」。
 LOCAL_CHANNELS = frozenset({"antigravity", "gemini_api"})
 COOKIE = "gateway_ui_session"
 TTL = 8 * 3600
+RELEASE_PAGE = "https://github.com/a-freshcat/turn-model-free/releases"
+LATEST_RELEASE_API = "https://api.github.com/repos/a-freshcat/turn-model-free/releases/latest"
+
+
+def release_version(value: Any) -> tuple[int, int, int] | None:
+    """把 `1.5.8` / `v1.5.8` / `1.5.8-dev1` / `1.5.8-rc.2` / `1.5.8+meta` 解析成 (major, minor, patch)。
+
+    只取前三段数字，**忽略预发布/构建后缀**（`-dev` `-rc` `-beta` `+build` 等）。
+
+    为什么必须忽略后缀：面板读本地版本走 `installed_version()`，而本机开发版常写成
+    `1.5.8-dev1`。早先这里用 `re.fullmatch` 只认纯三段，`-dev1` 直接返回 None，
+    面板于是把明明装好的网关显示成「未知」。忽略后缀后，本地开发版也能识别成
+    「基于 1.5.8」，只有真正不存在的版本号（如 `dev`、空串）才返回 None。
+    """
+    if not isinstance(value, str):
+        return None
+    match = re.match(
+        r"v?([0-9]{1,9})\.([0-9]{1,9})\.([0-9]{1,9})(?:[-+][0-9A-Za-z.+-]+)?$",
+        value.strip(),
+    )
+    if not match:
+        return None
+    major, minor, patch = map(int, match.groups())
+    return major, minor, patch
+
+
+def installed_version() -> tuple[int, int, int] | None:
+    root = Path(__file__).resolve().parent
+    try:
+        manifest = json.loads((root.parent / "package.json").read_text(encoding="utf-8"))
+        if isinstance(manifest, dict) and manifest.get("name") == "turn-model-free":
+            return release_version(manifest.get("version"))
+    except (OSError, ValueError):
+        pass
+    try:
+        return release_version((root / "VERSION").read_text(encoding="utf-8").strip())
+    except (OSError, UnicodeError):
+        return None
+
+
+async def latest_release(client):
+    result = await client.get(LATEST_RELEASE_API, headers={"Accept": "application/vnd.github+json"})
+    result.raise_for_status()
+    release = result.json()
+    tag = release.get("tag_name") if isinstance(release, dict) else None
+    version = release_version(tag)
+    if version is None or tag != "v" + ".".join(map(str, version)):
+        raise ValueError("Invalid release tag")
+    assets = release.get("assets")
+    return tag, version, {asset["name"]: asset for asset in (assets if isinstance(assets, list) else [])
+                          if isinstance(asset, dict) and isinstance(asset.get("name"), str)}
+
+
+def desktop_asset(tag, assets):
+    name = f"turn-model-free-desktop-{tag}.zip"
+    asset = assets.get(name, {})
+    size, digest = asset.get("size"), asset.get("digest")
+    if (type(size) is int and 0 < size <= desktop_update.MAX_ARCHIVE
+            and isinstance(digest, str) and re.fullmatch(r"sha256:[0-9a-fA-F]{64}", digest)):
+        return name, size, digest[7:].lower()
+    return None
+
+
+@asynccontextmanager
+async def release_download(client, url):
+    for _ in range(4):
+        async with client.stream("GET", url, follow_redirects=False) as response:
+            if not response.is_redirect:
+                response.raise_for_status()
+                yield response
+                return
+            target = response.next_request.url if response.next_request else None
+            if (target is None or target.scheme != "https" or target.host not in {
+                "github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com",
+            } or target.port not in (None, 443) or target.userinfo):
+                raise ValueError("Unexpected download redirect")
+            url = target
+    raise ValueError("Too many download redirects")
+
+
+def desktop_update_result():
+    if desktop_update.session is None:
+        return None
+    path = Path(__file__).resolve().parent / desktop_update.RESULT_FILE
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if (isinstance(value, dict) and value.get("status") in
+            ("success", "failed", "rolled_back", "repair_required") and release_version(value.get("version"))):
+        return {"status": value["status"], "version": value["version"]}
+    return None
+
+
+@router.post("/ui/update-check")
+async def update_check(request: Request):
+    if not authorized(request):
+        return guard_rejection(request)
+    try:
+        async with httpx.AsyncClient(timeout=6) as client:
+            tag, latest, assets = await latest_release(client)
+    except (httpx.HTTPError, ValueError):
+        return failure("暂时无法检查更新，请稍后重试。", 502)
+    current = installed_version()
+    return JSONResponse({
+        "current_version": ".".join(map(str, current)) if current is not None else None,
+        "latest_version": ".".join(map(str, latest)),
+        "update_available": latest > current if current is not None else None,
+        "release_url": f"{RELEASE_PAGE}/tag/{tag}",
+        "can_install": (desktop_update.session is not None and current is not None
+                        and latest > current and desktop_asset(tag, assets) is not None),
+    }, headers={"Cache-Control": "no-store"})
+
+
+class DesktopUpdateInput(BaseModel):
+    version: str = Field(max_length=30)
+
+
+@router.post("/ui/update-apply")
+async def update_apply(body: DesktopUpdateInput, request: Request):
+    if not authorized(request) or not same_origin(request):
+        return guard_rejection(request)
+    session = desktop_update.session
+    if session is None:
+        return failure("请在 Windows 桌面端升级。", 409)
+    if session.updating:
+        return failure("正在准备升级，请等待。", 409)
+    session.updating = True
+    root = Path(__file__).resolve().parent
+    stage = None
+    guard = request.app.state.web.protection
+    restarting = handed_off = False
+    try:
+        with anyio.fail_after(90):
+            async with httpx.AsyncClient(timeout=15) as client:
+                tag, latest, assets = await latest_release(client)
+                current = installed_version()
+                if tag != "v" + body.version or current is None or latest <= current:
+                    return failure("版本已变化，请重新检查更新。", 409)
+                asset = desktop_asset(tag, assets)
+                if asset is None:
+                    return failure("该版本没有可校验的桌面更新包。", 502)
+                name, size, expected = asset
+                stage = Path(tempfile.mkdtemp(prefix=".gateway-update-", dir=root))
+                digest = hashlib.sha256()
+                received = 0
+                url = f"{RELEASE_PAGE}/download/{tag}/{name}"
+                async with release_download(client, url) as response:
+                    async with await anyio.open_file(stage / name, "xb") as output:
+                        async for chunk in response.aiter_bytes(64 * 1024):
+                            received += len(chunk)
+                            if received > size:
+                                raise ValueError("Release size mismatch")
+                            digest.update(chunk)
+                            await output.write(chunk)
+                if received != size or digest.hexdigest() != expected:
+                    raise ValueError("Release integrity check failed")
+            destination, files = await anyio.to_thread.run_sync(
+                desktop_update.stage_install, stage, name, root, body.version)
+        restarting = await guard.begin_restart()
+        if not restarting:
+            return failure("还有模型请求在运行，结束后再升级。", 409)
+        session.handoff(stage, root, destination, files, body.version)
+        handed_off = True
+        return JSONResponse({"ok": True}, background=BackgroundTask(session.window.destroy))
+    except (httpx.HTTPError, TimeoutError, OSError, ValueError, BadZipFile, KeyError):
+        return failure("下载、校验或准备更新失败，当前版本仍可使用。", 502)
+    finally:
+        if not handed_off:
+            if restarting:
+                guard.restarting = False
+            session.updating = False
+            if stage is not None:
+                shutil.rmtree(stage, ignore_errors=True)
+
+
 
 
 async def available_models(pool, plugin, *, refresh=False):
@@ -110,18 +298,33 @@ def channel_capabilities(channel: str) -> dict:
     }
 
 
-# pack.js `credits.status` 有分支的渠道。qoder 系、raccoon 没有独立状态
-# 端点，调用会得到 `unsupported provider`，所以不声明。
+# pack.js `credits.status` 有分支的渠道（raccoon 现在读 setting_info 的
+# daily_point_claim 判断今天是否已领取每日积分）。
+#
+# qoder 系**也不走那条分支**（会拿到 404 → status null），但网关自己算得出它
+# 的签到状态（见 `WebManager.qoder_checkin_status`），所以它们仍然要出现在这里：
+# 这张表决定前端**要不要发**那次查询，而不是查询由谁实现。
 _PLUGIN_CREDIT_STATUS = frozenset({
-    "codearts", "buddy", "workbuddy", "lobsterai", "trae", "cline", "minimax",
+    "codearts", "buddy", "workbuddy", "trae", "minimax", "raccoon", "qoder", "qodercn",
 })
 
-# pack.js `credits.claimAll` 有签到实现的渠道。cline / workbuddy / raccoon 明确
-# 返回「后端没有签到接口」，不声明。
+# pack.js `credits.claimAll` 有签到实现的渠道。raccoon 已实现每日积分领取
+# （setting_info → daily-claim/prepare → daily-claim）；workbuddy 仍明确返回
+# 「后端没有签到接口」，不声明。
 _PLUGIN_CLAIM = frozenset({
-    "codearts", "buddy", "lobsterai", "qoder", "qodercn", "trae",
-    "minimax",
+    "codearts", "buddy", "qoder", "qodercn", "trae", "minimax", "raccoon",
 })
+
+# Qoder 系两家。它们的签到判据与其它渠道**不同**：不是「签到状态端点回
+# checked_in」，而是 `campaigns` 里有没有 `CLAIM_BENEFIT` 活动。见
+# `WebManager.qoder_checkin_status`。
+_QODER_CHANNELS = frozenset({"qoder", "qodercn"})
+
+# Qoder 的活动列表端点（与 pack.js `QODER_CAMPAIGNS_PATH` 同值）。
+# 这里在网关侧重算而不复用插件，是因为 pack.js 对 Qoder 没有 `credits.status`
+# 分支——转发过去只会拿到一句 `unsupported provider`。
+_QODER_CAMPAIGNS_PATH = "/sash/api/v1/me/campaigns"
+_QODER_CREDITS_TIMEOUT = 15.0
 
 
 def failure(message: str, status: int = 400):
@@ -288,6 +491,20 @@ def live_rate_limits(entry: dict, now_ms: int) -> dict[str, float]:
     return out
 
 
+def rate_limit_details(limits: dict[str, float], now_ms: int) -> list[dict[str, Any]]:
+    """将账号级模型限额转换成统一的、可倒计时的展示字段。"""
+    details = []
+    for model, reset_at_ms in limits.items():
+        remaining = max(0, math.ceil((reset_at_ms - now_ms) / 1000))
+        details.append({
+            "model": model,
+            "reset_at_ms": reset_at_ms,
+            "reset_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(reset_at_ms / 1000)),
+            "remaining_seconds": remaining,
+        })
+    return sorted(details, key=lambda item: (item["reset_at_ms"], item["model"]))
+
+
 def same_origin(request: Request) -> bool:
     return request.headers.get("origin") == str(request.base_url).rstrip("/")
 
@@ -361,6 +578,21 @@ class WebManager:
         self.bridged: dict[str, dict] = {}
         # 12 家的账号、凭据、模型与对话都由插件负责；这里只发现并代理。
         self.plugin = PluginGateway(bridge=self.bridge)
+        self.routing_path = path.parent / ".gateway-routing.json"
+        if self.routing_path.is_file():
+            try:
+                saved = json.loads(self.routing_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                saved = {}
+            if isinstance(saved, dict):
+                for channel, rule in saved.items():
+                    if channel not in CHANNELS or not isinstance(rule, dict):
+                        continue
+                    if rule.get("mode") == "balanced":
+                        pool.routing[channel] = {"mode": "balanced"}
+                    elif rule.get("mode") == "preferred" and isinstance(rule.get("accountId"), str):
+                        pool.routing[channel] = {"mode": "preferred", "accountId": rule["accountId"]}
+        self.plugin.routing = pool.routing
         self._balance_cache: dict[str, tuple[float, dict]] = {}
         # 调用保护必须是**号池正在用的那一个**，否则「上游拒绝 → 暂停」只写进
         # 一个没人读的实例：页面上看不到暂停，号池也照样换下一个号继续打。
@@ -470,10 +702,18 @@ class WebManager:
         await self.commit(update, activate_real=True)
 
     async def refresh_oauth_account(self, id_: str):
+        await self.protection.before_send()
         # 配额目录查询与对话请求共用同一凭据，出口也必须一致。
         account = next((a for a in self.pool.settings.accounts if a.id == id_), None)
-        value = await self.ag.refresh_catalog(id_, proxy=self.ag.resolve_proxy(
-            account.proxy if account else None))
+        try:
+            value = await self.ag.refresh_catalog(id_, proxy=self.ag.resolve_proxy(
+                account.proxy if account else None))
+        except OAuthFailure as exc:
+            if exc.reason in {"antigravity_http_401", "antigravity_http_403",
+                              "antigravity_http_429"}:
+                await self.protection.observe_failure(exc.reason)
+                self.protection.check()
+            raise
         models = {"antigravity/" + name: name for name in value.get("catalog", {})}
         def update(raw):
             entry = next((a for a in raw["accounts"] if a["id"] == id_), None)
@@ -482,6 +722,7 @@ class WebManager:
             entry["models"] = models
             entry["disabled_models"] = [m for m in entry.get("disabled_models", []) if m in models]
         await self.commit(update)
+        return value
 
     async def refresh_gemini_account(self, id_: str):
         """重新拉官方模型目录，刷新一个 API Key 账号的模型表。
@@ -605,6 +846,31 @@ class WebManager:
             return []
         return [row for row in (value or {}).get("accounts") or []
                 if isinstance(row, dict) and row.get("id")]
+
+    async def qoder_checkin_status(self, provider: str) -> dict:
+        """Qoder 系的签到状态。
+
+        为什么不转发插件的 `credits.status`：pack.js 对 Qoder 走默认
+        `fetchCheckinStatus`，而它打的是 `CHECKIN_ACTIVITY_STATUS_PATH`
+        （`/v2/billing/meter/checkin-activity-status`，Buddy 系端点）。Qoder 上
+        该路径 404，于是每个账号都回 `status: null`，页面永远显示「未知」。
+
+        Qoder 的真实判据在 `claimQoderDailyCheckin` 里：看
+        `/sash/api/v1/me/campaigns` 有没有 `actionType == "CLAIM_BENEFIT"`
+        的活动。桥接进程有凭据库访问权，由它按同一判据算（见
+        `scripts/pack_bridge.mjs` 的 `qoder.checkinStatus`）。
+
+        失败一律回空表而不是抛错：签到状态是冷数据里最便宜的一项，它挂了不该
+        让整次刷新失败——页面拿不到就显示「未知」，与以前一样。
+        """
+        try:
+            value = await self.bridge.call("qoder.checkinStatus", {"provider": provider},
+                                          attempts=1)
+        except BridgeError:
+            return {"accounts": []}
+        rows = [row for row in (value or {}).get("accounts") or []
+                if isinstance(row, dict) and row.get("accountId")]
+        return {"accounts": rows}
 
     async def _plugin_owner(self, account_id: str) -> str | None:
         """这个 id 属于插件里的哪个渠道；不在插件里返回 None。
@@ -733,8 +999,10 @@ class WebManager:
                 "enabled": enabled and not pending,
                 "status": status,
                 "cooldown_remaining_seconds":
-                    max(0, round((min(limits.values()) - now_ms) / 1000)) if cooling else 0,
+                    max(0, math.ceil((min(limits.values()) - now_ms) / 1000)) if cooling else 0,
+                "cooldown_until_ms": min(limits.values()) if cooling else 0,
                 "rate_limited_models": sorted(limits),
+                "rate_limit_details": rate_limit_details(limits, now_ms),
                 "expiresAt": int(entry.get("expiresAt") or 0),
                 "models": {}, "disabled_models": [],
                 "in_flight": 0, "fail_count": 0, "max_concurrency": 1,
@@ -748,14 +1016,15 @@ class WebManager:
             await self._discard_placeholder(account_id)
         return out
 
-    async def plugin_models(self, provider, *, probed: list[str] | None = None):
+    async def plugin_models(self, provider, *, probed: list[str] | None = None,
+                            include_disabled: bool = False):
         """该渠道可用的模型：取自插件网关的 `/v1/models`，按 `provider/` 前缀过滤。
 
         模型 id 必须与插件网关一致（`codearts/GLM-5.2`），否则对话时转发不过去。
 
-        插件网关只暴露**当前启用**的模型。某个渠道全部模型被关掉时（用户可以在
-        插件里关），这里会拿到空列表，页面就显示「模型 —」。那种情况下退回插件的
-        `model.list`，让用户至少看到有哪些模型、可以去插件里开启。
+        插件网关只暴露**当前启用**的模型。`include_disabled=True`（供 `model.list`
+        展示完整开关清单）或全部模型被关掉时，读取插件的 `model.list` 保留被禁用项，
+        让用户能看到并重新开启它们。
         """
         prefix = provider + "/"
         if probed is not None:
@@ -767,31 +1036,136 @@ class WebManager:
                 models = []
         listed = [{"id": model, "name": model[len(prefix):], "pool": None, "disabled": False}
                   for model in models if model.startswith(prefix)]
-        if listed:
+        if listed and not include_disabled:
             return listed
-        # 回退：插件自己的模型表（id 不带前缀，这里补上以保持对外一致）。
+        # 回退或完整视图：插件自己的模型表（id 不带前缀，这里补上以保持对外一致）。
         try:
             value = await self.bridge.call("model.list", {"provider": provider})
         except BridgeError:
-            return []
+            return listed
         out = []
+        seen: set[str] = set()
         for row in (value or {}).get("models") or []:
             if not isinstance(row, dict) or not row.get("id"):
                 continue
-            out.append({"id": prefix + row["id"],
+            full_id = prefix + row["id"]
+            seen.add(full_id)
+            out.append({"id": full_id,
                         "name": row.get("name") or row["id"],
                         "pool": None,
-                        "disabled": True,   # 插件网关没暴露它，对话会失败
+                        "disabled": bool(row.get("disabled")) if listed else True,
                         "native_id": row["id"]})
+        if listed:
+            for item in listed:
+                if item["id"] not in seen:
+                    out.append(item)
         return out
 
     async def rpc(self, method, payload, base):
+        if method in {"account.test", "account.refresh"}:
+            self.protection.check()
         provider = payload.get("provider")
         account_id = payload.get("accountId")
         rows = await self.rows()
         if provider is not None and provider not in CHANNELS:
             raise ValueError("未知渠道")
         selected = [r for r in rows if r["provider"] == provider]
+
+        # Plugin channels own their provider/model switches in channel-pack's
+        # persistent state. Local imported accounts in accounts.json still use
+        # the local commit path; plugin switches forward to bridge and refresh
+        # the cached /v1/models catalogue immediately.
+        if method in {
+            "provider.setEnabled", "model.setDisabled", "model.setDisabledMany", "model.setAllDisabled"
+        }:
+            if provider not in CHANNELS:
+                raise ValueError("未知渠道")
+            prefix = f"{provider}/"
+
+            async def forward_plugin_switch(rpc_method: str, rpc_payload: dict[str, Any]):
+                try:
+                    value = await self.bridge.call(rpc_method, rpc_payload, attempts=1)
+                except BridgeError as exc:
+                    raise ValueError(str(exc)) from None
+                self.plugin._catalog_at = float("-inf")
+                return value or {"ok": True}
+
+            if method == "provider.setEnabled":
+                if type(payload.get("enabled")) is not bool:
+                    raise ValueError("渠道开关参数无效")
+                enabled_flag = payload["enabled"]
+                if selected:
+                    def toggle_provider(raw):
+                        for account in raw["accounts"]:
+                            if account.get("channel", "buddy") != provider:
+                                continue
+                            account["status"] = "active" if enabled_flag else "disabled"
+                            account["disabled_models"] = [] if enabled_flag else sorted(account["models"])
+                    await self.commit(toggle_provider, reset_status_ids={r["id"] for r in selected})
+                if provider not in LOCAL_CHANNELS and not selected:
+                    return await forward_plugin_switch("provider.setEnabled", {
+                        "provider": provider, "enabled": enabled_flag})
+                return {"ok": True}
+
+            if type(payload.get("disabled")) is not bool:
+                raise ValueError("模型开关参数无效")
+            disabled_flag = payload["disabled"]
+
+            if method == "model.setDisabled":
+                model_id = payload.get("modelId")
+                if not isinstance(model_id, str) or not model_id:
+                    raise ValueError("模型不存在")
+                if not any(model_id in row["models"] for row in selected):
+                    if provider in LOCAL_CHANNELS:
+                        raise ValueError("模型不存在")
+                    native_id = model_id[len(prefix):] if model_id.startswith(prefix) else model_id
+                    return await forward_plugin_switch("model.setDisabled", {
+                        **payload, "provider": provider, "modelId": native_id})
+
+            if method == "model.setDisabledMany":
+                raw_ids = payload.get("modelIds")
+                if not isinstance(raw_ids, list) or not raw_ids or any(
+                        not isinstance(item, str) or not item for item in raw_ids):
+                    raise ValueError("模型开关参数无效")
+                local_aliases = {alias for row in selected for alias in row["models"]}
+                local_ids = [item for item in raw_ids if item in local_aliases]
+                plugin_ids = [
+                    item[len(prefix):] if item.startswith(prefix) else item
+                    for item in raw_ids if item not in local_aliases
+                ]
+                if local_ids:
+                    target_set = set(local_ids)
+                    def change_many(raw):
+                        for account in raw["accounts"]:
+                            if account.get("channel", "buddy") != provider:
+                                continue
+                            targets = target_set & account["models"].keys()
+                            disabled_set = set(account.get("disabled_models", []))
+                            account["disabled_models"] = sorted(
+                                disabled_set | targets if disabled_flag else disabled_set - targets)
+                    await self.commit(change_many)
+                if plugin_ids:
+                    if provider in LOCAL_CHANNELS:
+                        raise ValueError("模型不存在")
+                    return await forward_plugin_switch("model.setDisabledMany", {
+                        "provider": provider, "modelIds": plugin_ids, "disabled": disabled_flag})
+                return {"ok": True}
+
+            if method == "model.setAllDisabled":
+                if selected:
+                    def change_all(raw):
+                        for account in raw["accounts"]:
+                            if account.get("channel", "buddy") != provider:
+                                continue
+                            targets = set(account["models"])
+                            disabled_set = set(account.get("disabled_models", []))
+                            account["disabled_models"] = sorted(
+                                disabled_set | targets if disabled_flag else disabled_set - targets)
+                    await self.commit(change_all)
+                if provider not in LOCAL_CHANNELS and not selected:
+                    return await forward_plugin_switch("model.setAllDisabled", {
+                        "provider": provider, "disabled": disabled_flag})
+                return {"ok": True}
 
         def find_account(raw):
             account = next((a for a in raw["accounts"] if a["id"] == account_id), None)
@@ -810,6 +1184,40 @@ class WebManager:
                     for meta in [next((r.get("model_details", {}).get(r["models"][alias], {})
                                       for r in matches if r.get("model_details", {}).get(r["models"][alias])), {})]]
 
+        if method == "raccoon.openClaim":
+            if provider != "raccoon":
+                raise ValueError("请选择 Raccoon 渠道账号")
+            if not isinstance(account_id, str) or not account_id:
+                raise ValueError("缺少 Raccoon 账号")
+            if not any(row.get("id") == account_id for row in await self.plugin_accounts("raccoon")):
+                raise ValueError("Raccoon 账号不存在")
+            try:
+                value = await self.bridge.call("raccoon.openClaim", {"accountId": account_id}, attempts=1)
+            except BridgeError as exc:
+                raise ValueError(f"打开 Raccoon 账号页失败：{exc}") from None
+            return value or {"ok": True}
+        if method == "account.routing":
+            mode = payload.get("mode")
+            if provider is None or mode not in ("original", "balanced", "preferred"):
+                raise ValueError("请选择渠道和使用策略")
+            rule = {"mode": mode}
+            if mode == "preferred":
+                choices = selected
+                if provider not in LOCAL_CHANNELS and not any(row["id"] == account_id for row in selected):
+                    choices = await self.plugin_accounts(provider)
+                if not any(row["id"] == account_id and row["enabled"] for row in choices):
+                    raise ValueError("请选择该渠道已启用的账号")
+                rule["accountId"] = account_id
+            async with self.lock:
+                updated = dict(self.pool.routing)
+                if mode == "original":
+                    updated.pop(provider, None)
+                else:
+                    updated[provider] = rule
+                self._write(updated, self.routing_path)
+                self.pool.routing.clear()
+                self.pool.routing.update(updated)
+            return rule
         if method == "provider.status":
             statuses = {
                 channel: {
@@ -825,16 +1233,22 @@ class WebManager:
             # 12 家的账号在插件里，不在本机 accounts.json。不合并就会显示 0/0，
             # 而用户在插件里明明已经登录过。
             probed_models: list[str] | None = None
+            plugin_channels: list[str] = []
             for channel in CHANNELS:
                 if channel in LOCAL_CHANNELS:
                     continue
                 plugin_rows = await self.plugin_accounts(channel)
                 if not plugin_rows:
                     continue
+                plugin_channels.append(channel)
                 base = statuses[channel]
                 total = base["accounts"]["total"] + len(plugin_rows)
                 enabled = base["accounts"]["enabled"] + sum(r["status"] == "active" for r in plugin_rows)
                 statuses[channel]["accounts"] = {"total": total, "enabled": enabled}
+                statuses[channel]["closed"] = (
+                    (not base["accounts"]["total"] or base["closed"])
+                    and all(r["status"] == "disabled" for r in plugin_rows)
+                )
                 if not base["models"]["total"]:
                     if probed_models is None:
                         try:
@@ -844,8 +1258,24 @@ class WebManager:
                     models = await self.plugin_models(channel, probed=probed_models)
                     if models:
                         statuses[channel]["models"] = {"total": len(models),
-                                                       "disabled": 0}
-            return {"statuses": statuses}
+                                                       "disabled": sum(m["disabled"] for m in models)}
+            if plugin_channels:
+                try:
+                    plugin_status = await self.bridge.call(
+                        "provider.status",
+                        {"providers": plugin_channels},
+                        attempts=1,
+                    )
+                    for channel, status in (plugin_status or {}).get("statuses", {}).items():
+                        if channel not in statuses or not isinstance(status, dict):
+                            continue
+                        # 只合并模型开关与渠道关闭态，保留上面按冷却状态扣减过的 accounts.enabled。
+                        for key in ("models", "closed"):
+                            if key in status:
+                                statuses[channel][key] = status[key]
+                except BridgeError:
+                    pass
+            return {"statuses": statuses, "routing": dict(self.pool.routing)}
         if method == "account.list":
             merged = [{k: v for k, v in r.items() if k not in {"models", "disabled_models", "model_details"}}
                       for r in selected]
@@ -858,15 +1288,28 @@ class WebManager:
             models = model_rows(selected)
             if provider is not None and provider not in LOCAL_CHANNELS:
                 aliases = {m["id"] for m in models}
-                models = models + [m for m in await self.plugin_models(provider)
+                models = models + [m for m in await self.plugin_models(provider, include_disabled=True)
                                    if m["id"] not in aliases]
             return {"models": models}
         if method == "credits.status":
             # 签到状态归插件：各家的 `checked_in` 字段形状不同，pack.js 已经
-            # 按渠道解析过。没有状态的渠道（qoder 系、raccoon、zcode）由 pack.js
-            # 回 `unsupported provider`，这里当「没有可展示的状态」处理，不报错。
+            # 按渠道解析过。raccoon 读 setting_info.daily_point_claim 映射成统一形状；
+            # 没有状态的渠道（qoder 系、zcode）由 pack.js 回 `unsupported provider`，
+            # 这里当「没有可展示的状态」处理，不报错。
             if provider is None or provider in LOCAL_CHANNELS:
                 return {"accounts": []}
+            if provider in _QODER_CHANNELS:
+                # Qoder 系**没有** `credits.status` 分支：pack.js 的
+                # `collectCreditsStatus` 默认实现打的是 `CHECKIN_ACTIVITY_STATUS_PATH`
+                # （`/v2/billing/meter/checkin-activity-status`，那是 Buddy 系的端点），
+                # Qoder 上它是 404，于是每个账号都回 `status: null`，页面永远显示
+                # 「未知」。而 Qoder 的签到判据本来就不是「签到状态」，是
+                # `campaigns` 里有没有 `actionType == "CLAIM_BENEFIT"` 的活动
+                # ——`claimQoderDailyCheckin` 用的正是这个判据。
+                #
+                # 所以这里必须自己算一遍，形状对齐 pack.js 的 CheckinStatus，
+                # 前端 `checkinById` 才能照常消费。
+                return await self.qoder_checkin_status(provider)
             try:
                 value = await self.bridge.call("credits.status", {"provider": provider})
             except BridgeError:
@@ -1057,6 +1500,7 @@ class WebManager:
                 # 所以插件账号在这里必然查不到。以前那就直接落到 find_account 抛
                 # 「账号不存在」——调度开关因此点不动。
                 await self._update_in_plugin(account_id, patch["enabled"])
+                self.plugin._catalog_at = float("-inf")
                 return {"ok": True}
             await self.commit(lambda raw: find_account(raw).update(
                 status="active" if patch["enabled"] else "disabled"), reset_status_ids={account_id})
@@ -1070,6 +1514,7 @@ class WebManager:
                 # 令牌续期是插件自己的事；但「刷新」按钮按下去必须有真实动作，
                 # 否则用户看到的是一句成功的空操作。交给插件的 account.refresh。
                 try:
+                    await self.protection.before_send()
                     await self.bridge.call("account.refresh", {"accountId": account_id}, attempts=1)
                 except BridgeError as exc:
                     raise ValueError(f"刷新失败：{exc}") from None
@@ -1079,6 +1524,7 @@ class WebManager:
             elif target["driver"] == "gemini":
                 # API Key 没有令牌可续，但「刷新」仍有真实动作：重新拉官方模型目录，
                 # 把账号可用的模型表对齐上游。密钥被撤销时这里会明确报错并停用。
+                await self.protection.before_send()
                 await self.refresh_gemini_account(account_id)
             return {"ok": True}
         if method == "model.clearDead":
@@ -1112,6 +1558,7 @@ class WebManager:
                 if provider_of_account is None:
                     raise ValueError("账号不存在")
                 try:
+                    await self.protection.before_send()
                     value = await self.bridge.call(
                         "account.test", {"accountId": account_id}, attempts=1)
                 except BridgeError as exc:
@@ -1222,7 +1669,10 @@ async def state(request: Request):
                                     if row["driver"] == "antigravity" else None}
     raw_key = getattr(request.app.state, "api_key", b"")
     api_key = raw_key.decode("ascii", errors="ignore") if isinstance(raw_key, bytes) else str(raw_key)
+    version = installed_version()
     return JSONResponse({"ok": True, "demo": manager.demo, "persisted": not manager.demo,
+                         "current_version": ".".join(map(str, version)) if version else None,
+                         "desktop_update_result": desktop_update_result(),
                          "api_base": str(request.base_url).rstrip("/") + "/v1",
                          "api_key": api_key,
                          "accounts": snapshot,

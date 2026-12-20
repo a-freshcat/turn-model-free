@@ -107,6 +107,11 @@ async function main() {
   }
 
   if (!existsSync(PACK)) fail(`找不到 pack.js：${PACK}`)
+  // 后台定时续期与自动签到仅由 pack_bridge.mjs 单一进程负责，避免双进程同时轮换
+  // refresh_token 或以启动时的旧内存快照回写 state.json 覆盖用户的开关变更。
+  if (process.env.DSH_CHANNEL_PACK_DISABLE_BACKGROUND_TASKS === undefined) {
+    process.env.DSH_CHANNEL_PACK_DISABLE_BACKGROUND_TASKS = '1'
+  }
   const mod = await import(pathToFileURL(PACK).href)
   await mod.apply(ctx, {})
   process.stderr.write(`pack_gateway: 已请求在 127.0.0.1:${PORT} 启动网关\n`)

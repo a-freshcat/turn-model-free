@@ -25,13 +25,14 @@ from starlette.types import Receive, Scope, Send
 from account_manager import AccountManager, InvalidRequest, Lease, PoolUnavailable, UpstreamFailure
 from config import load_settings
 from demo_upstream import transport_for
-from plugin_gateway import PluginGateway, PluginGatewayError, plugin_rejection
-from upstream_client import DONE, MAX_EVENT, PreparedStream, UpstreamClient, encode_event
+from plugin_gateway import PluginGateway, PluginGatewayError
+from upstream_client import DONE, PreparedStream, UpstreamClient, encode_event
+from tencent_guard import scrub_messages
 from web_api import (CHANNELS, LOCAL_CHANNELS, WebManager, authorized as web_authorized,
                      failure as web_failure, router as web_router)
 from antigravity_auth import OAuthCallbackRedaction
 from request_limits import RequestLimitsMiddleware
-from protection import ProtectionBlocked, ProtectionMiddleware, SSEEventBuffer, observe_error_value
+from protection import ProtectionBlocked, ProtectionMiddleware, SSEProtectionObserver, observe_error_value
 
 ROOT = Path(__file__).resolve().parent
 
@@ -221,6 +222,7 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
+        await app.state.web.bridge.aclose()
         await app.state.upstream.aclose()
 
 
@@ -587,75 +589,130 @@ async def make_chat_response(body: ChatRequest, request: Request):
     return ChatResponse(body, pool, request.app.state.upstream)
 
 
+def _plugin_prompt_level() -> int:
+    """插件路径的提示词清洗档位。
+
+    与账号级 tencent_prompt_level 分开：插件网关是多家渠道的聚合入口，
+    拿不到单个 account 对象。这里用渠道级默认值，针对已知有
+    `@` + path 语义指纹校验的上游（buddy / codearts）。
+
+    取值优先级：GATEWAY_PLUGIN_PROMPT_LEVEL → 默认 2。
+    显式设为 0 可关闭（例如排查干净请求时）。
+    """
+    raw = os.environ.get("GATEWAY_PLUGIN_PROMPT_LEVEL", "2")
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return 2
+    return value if 0 <= value <= 3 else 2
+
+
 async def _plugin_chat(body: ChatRequest, request: Request):
     """把 12 家的对话转发给插件网关，按客户端要求做流式或整体透传。"""
     gateway: PluginGateway = request.app.state.web.plugin
     guard = request.app.state.web.protection
     provider = PluginGateway.provider_of(body.model)
     stream = body.stream is True
-    headers = {"Cache-Control": "no-store", "X-Accel-Buffering": "no"}
+    sse_headers = {"Cache-Control": "no-store", "X-Accel-Buffering": "no"}
+
+    def channel_error(message, code, status=403):
+        content = error_body(message, code, "permission_error")
+        content['error']['status'] = status
+        return content
+
+    def rejection(status=403):
+        if provider == 'buddy':
+            return channel_error('Buddy 上游拒绝了调用渠道。', 'upstream_channel_rejected', status)
+        return channel_error('CodeArts 上游拒绝了此请求。', 'upstream_forbidden', status)
+
+    def rejected_response(status):
+        content = rejection(status)
+        if stream:
+            return Response(encode_event(content) + DONE, media_type="text/event-stream", headers=sse_headers)
+        return JSONResponse(content, status_code=status)
+
     try:
         await guard.before_send(provider)
     except ProtectionBlocked as exc:
-        if exc.code != 'codearts_paused' or not stream:
+        if exc.code not in ('buddy_paused', 'codearts_paused'):
             raise
-        return Response(encode_event(error_body(exc.message, exc.code)) + DONE,
-                        media_type="text/event-stream", headers=headers)
+        paused = channel_error(exc.message, exc.code)
+        if stream:
+            return Response(encode_event(paused) + DONE, media_type="text/event-stream", headers=sse_headers)
+        return JSONResponse(paused, status_code=403)
     payload = body.model_dump(mode="json", exclude_none=True)
-    # channel-pack only accepts system messages for instructions.
-    for message in payload["messages"]:
-        if message["role"] == "developer":
-            message["role"] = "system"
+    # 插件路径此前完全绕过 tencent_guard：scrub_messages 只接在
+    # upstream_client.py（直连 OpenAI 驱动）上，buddy / codearts 走
+    # plugin_gateway → channel-pack 这条线时 payload 原样转发，system prompt
+    # 里的 `@` + path 语义词共现被直接送到上游。
+    #
+    # 上游对此返回「Illegal API invocation from an unapproved channel」。
+    # 探活请求不带 system prompt 所以能过，真实会话必带所以必被拒 ——
+    # 这正是「能探活却用不了」以及 v1.5.6 首次会话即暂停 Buddy 的成因。
+    #
+    # 实测（2026-11-30）：二分定位到 407 字段落，`@` 改成 `at ` 即通过。
+    # 默认档位 2；GATEWAY_PLUGIN_PROMPT_LEVEL=0 可关闭。
+    if provider in ("buddy", "codearts"):
+        payload["messages"] = scrub_messages(payload["messages"], _plugin_prompt_level())
     try:
         upstream = await gateway.chat(payload, stream=body.stream is True)
     except PluginGatewayError as exc:
         await guard.observe_failure('plugin_transport')
         return error_response(503, str(exc), "plugin_gateway_unavailable", "api_error")
-    status = upstream.status_code
-    media_type = upstream.headers.get("content-type", "")
-    if status != 200 or not stream or media_type.partition(";")[0].strip().lower() == "application/json":
+    if upstream.status_code == 413:
+        await upstream.aclose()
+        return error_response(413, '插件网关请求体过大，请压缩会话上下文或减少图片附件后重试。',
+                              'request_too_large', 'invalid_request_error')
+    if provider == 'codearts' and upstream.status_code == 403:
         try:
             detail = await upstream.aread()
         finally:
             await upstream.aclose()
-        rejection = plugin_rejection(provider, detail, status)
-        if rejection is not None:
-            await rejection.observe(guard)
-            if stream:
-                # The DSH OpenAI adapter reads terminal SSE errors without treating the
-                # upstream status as a rejection of the client's gateway credential.
-                return Response(encode_event(rejection.payload()) + DONE,
-                                media_type="text/event-stream", headers=headers)
-            return JSONResponse(rejection.payload(), status_code=rejection.status or 502)
-        if status != 200:
-            await guard.observe_failure(f'http_{status}')
-        elif not stream:
-            await observe_error_value(guard, detail)
+        await observe_error_value(guard, detail, provider=provider, http_status=403)
         guard.check()
-        if status == 200 and stream:
-            return Response(detail, media_type="text/event-stream", headers=headers)
-        return Response(content=detail, status_code=status, media_type=media_type or "application/json")
+        return rejected_response(403)
+    if upstream.status_code != 200:
+        try:
+            if provider == 'buddy' and upstream.status_code in (400, 403):
+                detail = await upstream.aread()
+                if await observe_error_value(guard, detail, provider=provider, observe_other=False):
+                    return rejected_response(upstream.status_code)
+                await guard.observe_failure(f'http_{upstream.status_code}')
+                guard.check()
+            else:
+                await guard.observe_failure(f'http_{upstream.status_code}')
+                guard.check()
+                detail = await upstream.aread()
+        finally:
+            await upstream.aclose()
+        return Response(content=detail, status_code=upstream.status_code,
+                        media_type=upstream.headers.get("content-type", "application/json"))
+    if body.stream is not True:
+        try:
+            content = await upstream.aread()
+            reason = await observe_error_value(guard, content, provider=provider)
+            guard.check()
+            if reason in ('codearts_http_403', 'buddy_channel_11128'):
+                return rejected_response(403)
+        finally:
+            await upstream.aclose()
+        return Response(content=content, status_code=200,
+                        media_type=upstream.headers.get("content-type", "application/json"))
 
     async def frames():
-        events = SSEEventBuffer()
+        observer = SSEProtectionObserver(guard, provider)
         try:
             async for chunk in upstream.aiter_bytes():
+                completed, denied = await observer.feed(chunk)
                 guard.check()
-                for frame, data in events.feed(chunk):
-                    if data and data != b'[DONE]':
-                        rejection = plugin_rejection(provider, data)
-                        if rejection is not None:
-                            await rejection.observe(guard)
-                            yield encode_event(rejection.payload()) + DONE
-                            return
-                        await observe_error_value(guard, data)
-                        guard.check()
+                if provider not in ('buddy', 'codearts'):
+                    yield chunk
+                    continue
+                for frame in completed:
                     yield frame
-                if len(events.pending) > MAX_EVENT:
-                    await guard.pause('repeated_failures')
-                    guard.check()
-            if events.pending:
-                yield bytes(events.pending)
+                if denied:
+                    yield encode_event(rejection()) + DONE
+                    return
         except ProtectionBlocked:
             yield encode_event(error_body('模型调用已暂停，请在管理页复制诊断信息交给 AI 排查。',
                                           'dispatch_paused'))
@@ -666,4 +723,5 @@ async def _plugin_chat(body: ChatRequest, request: Request):
         finally:
             await upstream.aclose()
 
-    return StreamingResponse(frames(), media_type="text/event-stream", headers=headers)
+    return StreamingResponse(frames(), media_type="text/event-stream",
+                             headers=sse_headers)
