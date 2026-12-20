@@ -45,6 +45,7 @@ const CHANNELS = {
 // 已下线/已移除的渠道：插件包里仍然认得这些 id，但网关不再给入口，
 // 列在这里是为了在数据里遇到它们时能过滤掉，而不是渲染出一张点不通的卡片。
 // 2026-12-17: trae 重新加入；cline / lobsterai 移除；loomy 仍下线。
+
 const RETIRED_CHANNELS = new Set(['loomy', 'cline', 'lobsterai'])
 
 const $ = id => document.getElementById(id)
@@ -154,6 +155,32 @@ function countdownClass(ms) {
   return ''
 }
 
+function rateLimitInfo(account, now = Date.now()) {
+  const raw = Array.isArray(account.rate_limit_details) ? account.rate_limit_details : []
+  const details = raw.map(item => {
+    const resetAtMs = Number(item?.reset_at_ms ?? item?.resetAtMs ?? Date.parse(item?.reset_at || ""))
+    const model = typeof item?.model === "string" ? item.model : ""
+    return { model, resetAtMs }
+  }).filter(item => Number.isFinite(item.resetAtMs) && item.resetAtMs > now)
+  const fallback = Number(account.cooldown_until_ms)
+  const fallbackAt = Number.isFinite(fallback) && fallback > now ? fallback : 0
+  if (!details.length && fallbackAt > 0) {
+    for (const model of Array.isArray(account.rate_limited_models) ? account.rate_limited_models : []) {
+      if (typeof model === "string" && model) details.push({ model, resetAtMs: fallbackAt })
+    }
+  }
+  details.sort((a, b) => a.resetAtMs - b.resetAtMs || a.model.localeCompare(b.model))
+  const until = details[0]?.resetAtMs || fallbackAt
+  const seconds = until > now ? Math.ceil((until - now) / 1000) : 0
+  const title = details.length
+    ? details.map(item => {
+        const local = new Date(item.resetAtMs).toLocaleString("zh-CN", { hour12: false })
+        return (item.model || "模型") + " · " + local + "（剩余 " + fmtCountdown(item.resetAtMs - now) + "，来源 UTC+8）"
+      }).join("；")
+    : (until > now ? "最早解禁 " + new Date(until).toLocaleString("zh-CN", { hour12: false }) + "（来源 UTC+8）" : "")
+  return { until, seconds, details, title }
+}
+
 /* ---------------------------------------------------------------- 数据 */
 let model = { accounts: [], models: [], api_base: '', api_key: '', statuses: {}, protection: null }
 let filterText = ''
@@ -229,20 +256,18 @@ function poolResetAt(poolId) {
 }
 
 function stateOf(account) {
-  const status = account.status || 'active'
-  if (status === 'reauth' || account.tokenDead) return { cls: 'err', text: '需重登' }
-  if (status === 'active') return { cls: 'ok', text: '正常' }
-  if (status === 'disabled') return { cls: 'stop', text: '已暂停' }
-  if (status === 'cooldown') {
-    const sec = account.cooldown_remaining_seconds || 0
-    // 冷却读数是「请求那一刻还剩多久」。10 秒一跳的倒计时把它往下扣，
-    // 扣到 0 就写「即将就绪」而不是继续显示「冷却中」——否则用户会以为
-    // 账号一直卡在冷却里，实际它早就该被重新调度了。
-    if (sec <= 0) return { cls: 'cool', text: '即将就绪' }
-    const text = sec >= 120 ? `冷却 ${Math.ceil(sec / 60)} 分` : `冷却 ${Math.ceil(sec)}s`
-    return { cls: 'cool', text }
+  const status = account.status || "active"
+  if (status === "reauth" || account.tokenDead) return { cls: "err", text: "需重登" }
+  if (status === "active") return { cls: "ok", text: "正常" }
+  if (status === "disabled") return { cls: "stop", text: "已暂停" }
+  if (status === "cooldown") {
+    const limit = rateLimitInfo(account)
+    const sec = limit.seconds || Number(account.cooldown_remaining_seconds) || 0
+    if (sec <= 0) return { cls: "cool", text: "即将就绪", title: limit.title }
+    const text = sec >= 120 ? "冷却 " + Math.ceil(sec / 60) + " 分" : "冷却 " + Math.ceil(sec) + "s"
+    return { cls: "cool", text, title: limit.title }
   }
-  return { cls: 'stop', text: status || '未知' }
+  return { cls: "stop", text: status || "未知" }
 }
 
 /* ---------------------------------------------------------------- 渲染：KPI */
@@ -298,6 +323,11 @@ function renderKpi() {
  *   3. 状态未知时按钮仍然显示，但 title 说明「点一下会现查」。
  */
 function claimButton(account) {
+  if (account.provider === "raccoon") {
+    return '<button class="mini claim" data-act="raccoon-open" title="打开当前 Raccoon 账号的官方领取页完成滑块验证">'
+      + '<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">'
+      + '<path d="M6 10l4-4M7 4h5v5"></path><path d="M11 9v3H4V5h3"></path></svg></button>'
+  }
   const checkin = account.checkin
   const checkedIn = Boolean(checkin?.checkedIn)
   const busy = claiming === account.provider || claiming === 'all'
@@ -422,17 +452,19 @@ function renderRoster() {
             ? '状态未知'
             : (checkin.blocked
               ? '当前不可领'
+              : (checkin.pendingVerification
+                ? '上游已确认 · 到账待核实'
               : (checkin.checkedIn
                 ? (checkin.credit > 0 ? `今日已签 +${checkin.credit}` : '今日已签')
-                : '今日未签'))
+                : '今日未签')))
           const tone = !checkin || checkin.known === false ? 'muted'
-            : (checkin.blocked || checkin.checkedIn ? 'muted' : 'pending')
-          const hint = checkin?.blocked && checkin.note ? ` title="${esc(checkin.note)}"` : ''
+            : (checkin.blocked || checkin.checkedIn || checkin.pendingVerification ? 'muted' : 'pending')
+          const hint = checkin?.note ? ` title="${esc(checkin.note)}"` : ''
           lines.push(`<div class="pool note-line">
             <span class="pool-name">签到</span>
             <span class="note-text ${tone}"${hint}>${esc(text)}</span>
           </div>`)
-          if (checkin?.blocked && checkin.note) {
+          if ((checkin?.blocked || checkin?.pendingVerification) && checkin.note) {
             lines.push(`<div class="pool note-line">
               <span class="pool-name">原因</span>
               <span class="note-text muted" title="${esc(checkin.note)}">${esc(checkin.note)}</span>
@@ -494,7 +526,7 @@ function renderRoster() {
       <div class="pools">${pools}</div>
 
       <div class="state-cell">
-        <span class="state ${state.cls}"><i></i>${esc(state.text)}</span>
+        <span class="state ${state.cls}"${state.title ? ` title="${esc(state.title)}"` : ""}><i></i>${esc(state.text)}</span>
         <span class="conc"><b>${inFlight}</b><span>/${maxConc}</span>${failNote}</span>
       </div>
 
@@ -948,6 +980,20 @@ async function handleAction(id, act, row) {
     return
   }
 
+  if (act === "raccoon-open") {
+    const btn = row.querySelector('[data-act="raccoon-open"]')
+    if (btn) btn.disabled = true
+    try {
+      await rpc('raccoon.openClaim', { provider: 'raccoon', accountId: id })
+      window.alert("已按账号 " + (account.name || id) + " 打开 Raccoon 官方领取页。完成滑块和领取后回到本页点刷新。")
+    } catch (error) {
+      window.alert("打开 Raccoon 账号页失败：" + error.message)
+    } finally {
+      if (btn) btn.disabled = false
+    }
+    return
+  }
+
   if (act === 'claim') {
     const btn = row.querySelector('[data-act="claim"]')
     if (btn) btn.disabled = true
@@ -967,7 +1013,7 @@ async function handleAction(id, act, row) {
   }
 
   if (act === 'toggle') {
-    const next = account.status === 'disabled'
+    const next = account.enabled === false
     try {
       await rpc('account.update', { accountId: id, patch: { enabled: next } })
       await load({ cold: true, credits: 'skip' })
@@ -981,7 +1027,9 @@ async function handleAction(id, act, row) {
     const btn = row.querySelector('[data-act="refresh"]')
     btn.disabled = true
     try {
-      if (account.driver === 'antigravity') {
+      if (account.provider === "raccoon") {
+        await load({ cold: true, credits: "force" })
+      } else if (account.driver === "antigravity") {
         const reply = await api('/ui/quota/refresh', {
           method: 'POST',
           body: JSON.stringify({ method: 'quota.refresh', payload: { accountId: id } }),
@@ -1141,16 +1189,25 @@ function creditsDue(now) {
 
 /** 把实时运行态叠到已有账号行上；不改动积分等冷数据。 */
 function withRuntime(rows, stateById) {
+  const now = Date.now()
   return rows.map(row => {
     const runtime = stateById.get(row.id) || {}
+    const enabled = runtime.status ? runtime.status !== "disabled" : row.enabled !== false
+    const until = Number(row.cooldown_until_ms)
+    const liveCooldown = enabled && Number.isFinite(until) && until > now
+    const status = !enabled ? "disabled" : (liveCooldown ? "cooldown" : (runtime.status || row.status || "active"))
     return {
       ...row,
-      status: runtime.status || row.status,
-      enabled: runtime.status ? runtime.status !== 'disabled' : row.enabled !== false,
+      status,
+      enabled,
       in_flight: runtime.in_flight ?? row.in_flight ?? 0,
       max_concurrency: runtime.max_concurrency ?? row.max_concurrency ?? 1,
       fail_count: runtime.fail_count ?? row.fail_count ?? 0,
-      cooldown_remaining_seconds: runtime.cooldown_remaining_seconds ?? row.cooldown_remaining_seconds ?? 0,
+      cooldown_remaining_seconds: liveCooldown
+        ? Math.max(0, Math.ceil((until - now) / 1000))
+        : (runtime.cooldown_remaining_seconds ?? row.cooldown_remaining_seconds ?? 0),
+      cooldown_until_ms: row.cooldown_until_ms ?? runtime.cooldown_until_ms ?? 0,
+      rate_limit_details: row.rate_limit_details ?? runtime.rate_limit_details ?? [],
     }
   })
 }
@@ -1281,6 +1338,8 @@ async function loadInner({ cold, credits }) {
               known: status !== null,
               checkedIn: status ? status.todayCheckedIn === true : false,
               credit: status ? Number(status.todayCredit || 0) : 0,
+              pendingVerification: status ? status.pendingVerification === true : false,
+              requiresBrowser: status ? status.requiresBrowser === true : false,
               blocked: status ? status.actionRequired === true : false,
               note: status && typeof status.note === 'string' ? status.note : '',
               at: lastCheckinAt,
@@ -1326,7 +1385,11 @@ async function loadInner({ cold, credits }) {
           const refreshable = row.refreshable !== false
           const tokenDead = (expiresAt > 0 && expiresAt <= Date.now() && !refreshable)
             || /APIG\.0602|security token has expired|STS5\.180[56]|refresh token has been used|credential expired/i.test(balanceError)
-          const rawStatus = runtime.status || row.status || 'active'
+          // 插件行直接来自 channel-pack 的实时 account.list。它包含
+          // modelRateLimits 的账号级冷却，优先于 /ui/state 中可能滞后的运行态。
+          const rawStatus = row.status === 'cooldown'
+            ? 'cooldown'
+            : (runtime.status || row.status || 'active')
           external.push({
             id: row.id,
             name: (row.nickname || '未命名账号').replace(/\s*·\s*冷却.*$/, ''),
@@ -1343,8 +1406,12 @@ async function loadInner({ cold, credits }) {
             in_flight: runtime.in_flight ?? row.in_flight ?? 0,
             max_concurrency: runtime.max_concurrency ?? row.max_concurrency ?? 1,
             fail_count: runtime.fail_count ?? row.fail_count ?? 0,
-            cooldown_remaining_seconds: runtime.cooldown_remaining_seconds ?? row.cooldown_remaining_seconds ?? 0,
+            cooldown_remaining_seconds: row.status === 'cooldown'
+              ? (row.cooldown_remaining_seconds ?? 0)
+              : (runtime.cooldown_remaining_seconds ?? row.cooldown_remaining_seconds ?? 0),
             rate_limited_models: row.rate_limited_models || [],
+            cooldown_until_ms: row.cooldown_until_ms ?? 0,
+            rate_limit_details: row.rate_limit_details || [],
             // 这一轮没查积分时沿用上次读数，并带上它的时刻（页面会标出来）。
             balance: credit?.balance ?? cached?.balance ?? null,
             balanceError,
@@ -1788,6 +1855,7 @@ function startTimers() {
     renderResetStrip()
     if (currentView === 'pool') renderKpi()
     renderSide()
+    renderRoster()
   }, TICK_MS)
   coldTimer = setInterval(() => {
     if (!connected) return

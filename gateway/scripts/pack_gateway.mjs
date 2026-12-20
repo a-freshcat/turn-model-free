@@ -11,18 +11,15 @@
 //
 // 本脚本没有 RPC 语义，只有一个职责：把网关拉起来并保持进程存活。退出由父进程
 // （桥）负责——桥退出后这里 stdin 关闭，直接结束。
-import { fileURLToPath, pathToFileURL } from 'node:url'
+import { pathToFileURL } from 'node:url'
 import { existsSync } from 'node:fs'
 import { homedir } from 'node:os'
 import path from 'node:path'
 import { dshRequire, findDshModules } from './dsh_modules.mjs'
 
-const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
-const BUNDLED_PACK = path.join(ROOT, 'vendor', 'channel-pack', 'pack.js')
 const DEFAULT_PACK_HOME = path.join(
   homedir(), '.dsh', 'profiles', 'desktop', 'node_modules', 'dsh-our-free-model')
-// 默认使用随包分发的渠道运行时；显式设置 DSH_PACK_HOME / DSH_PACK_PATCHED 时以外部路径为准。
-const DSH_HOME = process.env.DSH_PACK_HOME || (existsSync(BUNDLED_PACK) ? ROOT : DEFAULT_PACK_HOME)
+const DSH_HOME = process.env.DSH_PACK_HOME || DEFAULT_PACK_HOME
 const PACK = process.env.DSH_PACK_PATCHED || path.join(DSH_HOME, 'vendor', 'channel-pack', 'pack.js')
 const PORT = process.env.DSH_OPENAI_GATEWAY_PORT || '18326'
 
@@ -110,6 +107,11 @@ async function main() {
   }
 
   if (!existsSync(PACK)) fail(`找不到 pack.js：${PACK}`)
+  // 后台定时续期与自动签到仅由 pack_bridge.mjs 单一进程负责，避免双进程同时轮换
+  // refresh_token 或以启动时的旧内存快照回写 state.json 覆盖用户的开关变更。
+  if (process.env.DSH_CHANNEL_PACK_DISABLE_BACKGROUND_TASKS === undefined) {
+    process.env.DSH_CHANNEL_PACK_DISABLE_BACKGROUND_TASKS = '1'
+  }
   const mod = await import(pathToFileURL(PACK).href)
   await mod.apply(ctx, {})
   process.stderr.write(`pack_gateway: 已请求在 127.0.0.1:${PORT} 启动网关\n`)

@@ -29659,7 +29659,7 @@ import { ReasoningEffortId, ToolCallId } from "@deepseek-ai/dsh-llm";
 import { credentialRef } from "@deepseek-ai/dsh-credentials";
 
 // vendor/channel-pack/src/channel-pack-store.ts
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, statSync as statSyncChannelPack, unlinkSync as unlinkSyncChannelPack, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import Schema from "@deepseek-ai/schemastery";
@@ -29874,6 +29874,14 @@ var FileStore = class {
     this.logger = logger2;
   }
   kind = "file";
+  statVersion() {
+    try {
+      const st = statSyncChannelPack(this.path);
+      return `${st.mtimeMs}:${st.ctimeMs}:${st.size}:${st.ino}`;
+    } catch {
+      return "";
+    }
+  }
   load() {
     try {
       if (!existsSync(this.path)) return this.bootstrapFromCredentialRefs();
@@ -29900,9 +29908,17 @@ var FileStore = class {
   }
   write(state) {
     mkdirSync(join(this.home, "channel-pack"), { recursive: true });
-    const tmp = `${this.path}.tmp`;
-    writeFileSync(tmp, JSON.stringify(state, null, 2), "utf-8");
-    renameSync(tmp, this.path);
+    const tmp = `${this.path}.${process.pid}.${Math.random().toString(36).slice(2, 8)}.tmp`;
+    try {
+      writeFileSync(tmp, JSON.stringify(state, null, 2), "utf-8");
+      renameSync(tmp, this.path);
+    } catch (error) {
+      try {
+        unlinkSyncChannelPack(tmp);
+      } catch {
+      }
+      throw error;
+    }
   }
   /**
    * 首次启动的数据恢复（**仅在状态文档不存在时**执行一次）。
@@ -29997,6 +30013,14 @@ var FileLockStore = class {
     this.logger = logger2;
   }
   kind = "file";
+  statVersion() {
+    try {
+      const st = statSyncChannelPack(this.path);
+      return `${st.mtimeMs}:${st.ctimeMs}:${st.size}:${st.ino}`;
+    } catch {
+      return "";
+    }
+  }
   load() {
     try {
       if (!existsSync2(this.path)) return { exists: false, locks: {} };
@@ -30131,11 +30155,28 @@ var AccountPool = class {
    * `store.save()` 本身是异步的，两个写者的 `save` 可以乱序完成。
    */
   storeChain = Promise.resolve();
+  /** 上次同步到的持久化文件版本（mtime/ctime/size/ino），用于跨进程变更感知。 */
+  storeVersion = "";
   /** 锁定表的独立后端（权威落盘点）。 */
   lockStore;
-  /** 首次访问时从后端载入账号列表、黑名单与锁定表。 */
+  /** 首次访问时从后端载入账号列表、黑名单与锁定表；文件后端在外部进程改写后自动重载。 */
   ensureLoaded() {
-    if (this.loaded) return;
+    if (this.loaded) {
+      if (this.store.kind === "file" && typeof this.store.statVersion === "function") {
+        const diskVersion = this.store.statVersion();
+        if (diskVersion !== "" && diskVersion !== this.storeVersion) {
+          const state2 = this.store.load();
+          if (state2 !== void 0) {
+            this.cache = state2.accounts;
+            this.modelCache = state2.disabledModels;
+            this.gatewayEnabledCache = state2.gatewayEnabled !== false;
+            this.providerOrderCache = state2.providerOrder ?? [];
+            this.storeVersion = diskVersion;
+          }
+        }
+      }
+      return;
+    }
     this.loaded = true;
     const state = this.store.load();
     if (state !== void 0) {
@@ -30144,6 +30185,7 @@ var AccountPool = class {
       this.gatewayEnabledCache = state.gatewayEnabled !== false;
       this.providerOrderCache = state.providerOrder ?? [];
     }
+    this.storeVersion = typeof this.store.statVersion === "function" ? this.store.statVersion() : "";
     this.loadLocks(state);
   }
   /**
@@ -30183,6 +30225,7 @@ var AccountPool = class {
     this.modelCache = state.disabledModels ?? {};
     this.gatewayEnabledCache = state.gatewayEnabled !== false;
     this.providerOrderCache = state.providerOrder ?? [];
+    this.storeVersion = typeof this.store.statVersion === "function" ? this.store.statVersion() : "";
     return true;
   }
   /**
@@ -30222,9 +30265,21 @@ var AccountPool = class {
    * `.catch()` 派生量更新 {@link storeChain}，让**链本身不被一次失败打断**
    * ——否则后续所有写都会跟着拒绝，账号池进入永不落盘状态。
    */
-  queueStoreSave() {
+  queueStoreSave(scope = "all") {
     if (this.store.kind === "memory") return Promise.resolve();
     const next = this.storeChain.then(async () => {
+      if (this.store.kind === "file" && typeof this.store.statVersion === "function") {
+        const diskVersion = this.store.statVersion();
+        if (diskVersion !== "" && diskVersion !== this.storeVersion) {
+          const disk = this.store.load();
+          if (disk !== void 0) {
+            if (scope !== "accounts" && scope !== "all") this.cache = disk.accounts;
+            if (scope !== "models" && scope !== "all") this.modelCache = disk.disabledModels;
+            if (scope !== "gatewayEnabled" && scope !== "all") this.gatewayEnabledCache = disk.gatewayEnabled !== false;
+            if (scope !== "providerOrder" && scope !== "all") this.providerOrderCache = disk.providerOrder ?? [];
+          }
+        }
+      }
       await this.store.save({
         accounts: this.cache,
         disabledModels: this.modelCache,
@@ -30234,6 +30289,9 @@ var AccountPool = class {
         gatewayEnabled: this.gatewayEnabledCache,
         providerOrder: this.providerOrderCache
       });
+      if (typeof this.store.statVersion === "function") {
+        this.storeVersion = this.store.statVersion();
+      }
     });
     this.storeChain = next.catch(() => {
     });
@@ -30252,7 +30310,7 @@ var AccountPool = class {
       this.ctx.logger?.warn?.("[channel-pack] \u65E0\u6301\u4E45\u5316\u540E\u7AEF\uFF0C\u8D26\u53F7\u53D8\u66F4\u672A\u843D\u76D8");
       return;
     }
-    await this.queueStoreSave();
+    await this.queueStoreSave("accounts");
   }
   /**
    * 读取某 provider 的模型黑名单（被关闭的模型 id 集合）。
@@ -30304,7 +30362,7 @@ var AccountPool = class {
       this.ctx.logger?.warn?.("[channel-pack] \u65E0\u6301\u4E45\u5316\u540E\u7AEF\uFF0C\u7F51\u5173\u5F00\u5173\u4EC5\u672C\u6B21\u4F1A\u8BDD\u6709\u6548");
       return;
     }
-    await this.queueStoreSave();
+    await this.queueStoreSave("gatewayEnabled");
   }
   /**
    * 读取供应商自定义显示顺序（进程内权威副本）。
@@ -30333,7 +30391,7 @@ var AccountPool = class {
       this.ctx.logger?.warn?.("[channel-pack] \u65E0\u6301\u4E45\u5316\u540E\u7AEF\uFF0C\u4F9B\u5E94\u5546\u987A\u5E8F\u4EC5\u672C\u6B21\u4F1A\u8BDD\u6709\u6548");
       return;
     }
-    await this.queueStoreSave();
+    await this.queueStoreSave("providerOrder");
   }
   /**
    * 打开/关闭某个模型。
@@ -30343,6 +30401,7 @@ var AccountPool = class {
    * "键存在且为 true 即隐藏"，配置文件也不会随开关操作无限膨胀。
    */
   async setModelDisabled(provider, modelId, disabled) {
+    this.ensureLoaded();
     const next = { ...this.modelCache };
     const perProvider = { ...next[provider] ?? {} };
     if (disabled) perProvider[modelId] = true;
@@ -30477,7 +30536,7 @@ var AccountPool = class {
       this.ctx.logger?.warn?.("[channel-pack] \u65E0\u6301\u4E45\u5316\u540E\u7AEF\uFF0C\u6A21\u578B\u9ED1\u540D\u5355\u53D8\u66F4\u672A\u843D\u76D8");
       return;
     }
-    await this.queueStoreSave();
+    await this.queueStoreSave("models");
   }
   /**
    * 状态文档里那份**镜像字段**（`loomyPermanentLocked`）。
@@ -30541,7 +30600,7 @@ var AccountPool = class {
       await this.lockStore.save({ ...this.permanentLockCache });
     }
     if (this.store.kind === "memory") return;
-    await this.queueStoreSave().catch((error) => {
+    await this.queueStoreSave("locks").catch((error) => {
       this.ctx.logger?.warn?.(
         `[channel-pack] \u9501\u5B9A\u955C\u50CF\u5B57\u6BB5\u5199\u5165\u5931\u8D25\uFF08\u72EC\u7ACB\u6587\u6863\u5DF2\u4FDD\u5B58\uFF0C\u4E0D\u5F71\u54CD\u672C\u4FA7\u9009\u53F7\uFF09: ${String(error)}`
       );
@@ -32113,6 +32172,14 @@ var FileDeadModelStore = class {
     this.logger = logger2;
   }
   kind = "file";
+  statVersion() {
+    try {
+      const st = statSyncChannelPack(this.path);
+      return `${st.mtimeMs}:${st.ctimeMs}:${st.size}:${st.ino}`;
+    } catch {
+      return "";
+    }
+  }
   load() {
     try {
       if (!existsSync4(this.path)) return {};
@@ -32939,6 +33006,10 @@ function codeartsQuotaExhaustedMessage(model, resetAtMs, nowMs = Date.now()) {
   const when = formatResetIn(resetAtMs, nowMs);
   return `codearts: \u6A21\u578B ${model} \u7684\u514D\u8D39\u989D\u5EA6\uFF08benefit\uFF09\u5DF2\u7528\u5C3D\uFF0C\u9884\u8BA1 ${when}\u540E\u91CD\u7F6E\uFF08\u6309 UTC+8 \u81EA\u7136\u65E5\u7ED3\u7B97\uFF0C\u9884\u8BA1 ${new Date(resetAtMs).toISOString()}\uFF09\u3002\u53EF\u6539\u7528\u5176\u5B83\u6A21\u578B\uFF0C\u6216\u5728 Channel Pack \u7684 CodeArts \u9762\u677F\u5207\u6362/\u6DFB\u52A0\u8D26\u53F7\u3002`;
 }
+function codeartsAllQuotaExhaustedMessage(model, resetAtMs, nowMs = Date.now()) {
+  const when = formatResetIn(resetAtMs, nowMs);
+  return "codearts: 模型 " + model + " 的所有账号额度耗尽，预计 " + when + "后重置（按 UTC+8 自然日结算，预计 " + new Date(resetAtMs).toISOString() + "）。";
+}
 function isQueueError(status, body) {
   return status === 400 && (body.includes("TM.00001041") || /peak\s+usage|try\s+again\s+after|peak\s+hours/i.test(body) || /high\s+demand|too\s+many\s+requests/i.test(body));
 }
@@ -32950,7 +33021,9 @@ function isSseQueueErrorCode(code) {
   return code === "TM.00001041" || /81111|TPM|(^|[^0-9])429([^0-9]|$)|rate.?limit|too many requests|排队|限流/i.test(code);
 }
 function isSseQuotaExhaustedErrorCode(code, message2) {
-  return code.includes("4291") || /insufficient[\s_-]+quota/i.test(message2);
+  const combined = String(code ?? "") + " " + String(message2 ?? "");
+  if (/\bModelArts\.4401\b/i.test(combined)) return true;
+  return /(?:insufficient[\s_-]+quota|quota(?:\s+|\W)*(?:exhausted|depleted|used\s*up)|(?:quota|benefit).{0,32}(?:exhausted|depleted|used\s*up|用尽|用完|耗尽)|(?:额度|配额).{0,24}(?:不足|用尽|用完|耗尽))/i.test(combined);
 }
 function errorDetail(body) {
   try {
@@ -33468,7 +33541,13 @@ var CodeArtsAdapter = class extends LlmAdapter {
                 continue;
               }
             }
-            throw new LlmError2(message2, QUOTA_EXCEEDED_CODE, { status: 200 });
+            throw new LlmError2(
+              this.options.accountPool
+                ? codeartsAllQuotaExhaustedMessage(options.model, nextUtc8DayStartMs())
+                : message2,
+              QUOTA_EXCEEDED_CODE,
+              { status: 200 }
+            );
           }
           if (error instanceof SseQueueRetryError) {
           } else if (error instanceof LlmError2 && error.code === BENEFIT_NOT_FOUND_CODE && isBenefitModel && !benefitHeaderDropped) {
@@ -33531,7 +33610,13 @@ var CodeArtsAdapter = class extends LlmAdapter {
               continue;
             }
           }
-          throw new LlmError2(message2, QUOTA_EXCEEDED_CODE, { status: response.status });
+          throw new LlmError2(
+            this.options.accountPool
+              ? codeartsAllQuotaExhaustedMessage(options.model, nextUtc8DayStartMs())
+              : message2,
+            QUOTA_EXCEEDED_CODE,
+            { status: response.status }
+          );
         }
         if (this.options.accountPool && isRateLimited(errorText, response.status)) {
           const parsed = parseRateLimitError(errorText, options.model, response.status);
@@ -33542,8 +33627,13 @@ var CodeArtsAdapter = class extends LlmAdapter {
                 parsed.modelId,
                 parsed.resetTimeMs
               );
+              rateLimitTried.add(currentAccountId);
             }
-            const next = await this.options.accountPool.getAvailableAccount("codearts", options.model);
+            const next = await this.options.accountPool.getAvailableAccount(
+              "codearts",
+              options.model,
+              rateLimitTried
+            );
             if (next && !rateLimitTried.has(next.entry.id)) {
               rateLimitTried.add(next.entry.id);
               credential = next.credential;
@@ -33973,15 +34063,26 @@ function isRateLimited(body, status) {
   return hasRateLimitBusinessCode(body) || RATE_LIMIT_PATTERN.test(body);
 }
 var RESET_TIME_PATTERN = /(?:将在|reset at)\s+([\d-]+\s+[\d:]+)\s+(UTC[+-]\d+(?::\d+)?)/i;
+var BUDDY_QUOTA_PATTERN = /quota\s*(?:exceeded|exhausted)|quota[_ -]exceeded|insufficient\s+(?:quota|balance)|(?:余额|额度|积分)\s*(?:不足|耗尽|用尽)|(?:使用量|用量|额度)(?:已)?(?:超出|超限|达到上限|用完)/i;
+function isBuddyQuotaExhausted(body) {
+  if (typeof body !== "string" || body.length === 0) return false;
+  return BUDDY_QUOTA_PATTERN.test(body);
+}
 var RATE_LIMIT_FALLBACK_MS = 36e5;
-function parseRateLimitError(body, currentModel, status) {
+function parseRateLimitError(body, currentModel, status, options = {}) {
+  const requireExplicitQuota = options?.requireExplicitQuota === true;
+  if (requireExplicitQuota && !isBuddyQuotaExhausted(body)) {
+    return null;
+  }
   const fallback = () => ({
     modelId: currentModel,
     resetTimeMs: Date.now() + RATE_LIMIT_FALLBACK_MS
   });
   try {
     const data = JSON.parse(body);
-    const msg = typeof data.msg === "string" ? data.msg : "";
+    const nested = data.error && typeof data.error === "object" ? data.error : {};
+    const msg = [data.msg, data.message, data.error_msg, nested.message, nested.error_msg]
+      .find((value) => typeof value === "string") ?? "";
     const resetMatch = RESET_TIME_PATTERN.exec(msg);
     if (resetMatch) {
       const resetMs = Date.parse(`${resetMatch[1]} ${resetMatch[2]}`);
@@ -33989,12 +34090,18 @@ function parseRateLimitError(body, currentModel, status) {
         return { modelId: currentModel, resetTimeMs: resetMs };
       }
     }
-    if (isRateLimited(body, status)) {
+    if (requireExplicitQuota) {
+      return fallback();
+    }
+    if (hasRateLimitBusinessCode(body) || RATE_LIMIT_PATTERN.test(msg) || status === 429) {
       return fallback();
     }
     return null;
   } catch {
-    return status === 429 ? fallback() : null;
+    if (requireExplicitQuota) {
+      return fallback();
+    }
+    return status === 429 || RATE_LIMIT_PATTERN.test(body) ? fallback() : null;
   }
 }
 
@@ -35726,15 +35833,22 @@ var BuddyAdapter = class _BuddyAdapter extends LlmAdapter2 {
         let contentRejectionStatus = 0;
         let contentRejectionBody = "";
         const rateLimitMarked = /* @__PURE__ */ new Set();
+        let allPersistentQuota = true;
         for (; ; ) {
-          if (currentAccountId !== "" && isRateLimited(errorText, response.status) && !rateLimitMarked.has(currentAccountId)) {
+          const persistentQuota = isBuddyQuotaExhausted(errorText);
+          allPersistentQuota = allPersistentQuota && persistentQuota;
+          if (currentAccountId !== "" && persistentQuota && !rateLimitMarked.has(currentAccountId)) {
             rateLimitMarked.add(currentAccountId);
-            const parsed = parseRateLimitError(errorText, options.model, response.status);
-            await this.options.accountPool.updateModelRateLimit(
-              currentAccountId,
-              parsed?.modelId ?? options.model,
-              parsed?.resetTimeMs ?? Date.now() + RATE_LIMIT_FALLBACK_MS
-            );
+            const parsed = parseRateLimitError(errorText, options.model, response.status, {
+              requireExplicitQuota: true
+            });
+            if (parsed !== null) {
+              await this.options.accountPool.updateModelRateLimit(
+                currentAccountId,
+                parsed.modelId,
+                parsed.resetTimeMs
+              );
+            }
           }
           const next = await this.options.accountPool.getAvailableAccount(
             this.product.id,
@@ -35766,7 +35880,10 @@ var BuddyAdapter = class _BuddyAdapter extends LlmAdapter2 {
             );
             continue;
           }
-          if (response.status === 401 || response.status === 403) continue;
+          if (response.status === 401 || response.status === 403) {
+            allPersistentQuota = false;
+            continue;
+          }
           if (!isRateLimited(errorText, response.status)) {
             throw new LlmError3(`${this.product.id}: ${errorDetail2(errorText)}`, httpErrorCode2(response.status, errorText), { status: response.status });
           }
@@ -35779,7 +35896,13 @@ var BuddyAdapter = class _BuddyAdapter extends LlmAdapter2 {
             true
           );
         }
-        throw new LlmError3(`${this.product.id}: \u6A21\u578B ${options.model} \u6240\u6709\u8D26\u53F7\u5747\u53D7\u9650\uFF0C\u8BF7\u7A0D\u540E\u518D\u8BD5`, "QUOTA_EXCEEDED");
+        throw new LlmError3(
+          allPersistentQuota
+            ? `${this.product.id}: \u6A21\u578B ${options.model} \u989D\u5EA6\u5DF2耗尽，\u8BF7等待恢复或更换模型`
+            : `${this.product.id}: \u6A21\u578B ${options.model} 暂时被限流（HTTP 429 rate limit），请稍后重试`,
+          allPersistentQuota ? "QUOTA_EXCEEDED" : "RATE_LIMIT",
+          { status: response.status }
+        );
       }
       throw new LlmError3(`${this.product.id}: ${errorDetail2(errorText)}`, httpErrorCode2(response.status, errorText), { status: response.status });
     }
@@ -39660,7 +39783,7 @@ function traeSOLOHeaders(credential, product, stream, machineIdGeneration = 0) {
     "X-Device-Brand": product.deviceBrand,
     "Request-Traffic-Type": "prod"
   };
-  if (credential.machine_id.length > 0) {
+  if (typeof credential.machine_id === "string" && credential.machine_id.length > 0) {
     headers["X-Machine-Id"] = deriveRotatingMachineId(credential.machine_id, machineIdGeneration);
   }
   headers["X-Device-Id"] = traeRequestDeviceId(credential);
@@ -39697,7 +39820,11 @@ function traeCheckinHeaders(credential, product, userId) {
   };
 }
 function deriveDeviceId15(userId) {
-  return seededDigits(15, userId, "devid");
+  const bs = seededStream(userId, "devid", 15);
+  const rawFirst = bs[0] % 10;
+  const first = (rawFirst === 0 ? 1 + ((bs[0] >>> 4) % 9) : rawFirst).toString();
+  const rest = bs.slice(1).map((b) => (b % 10).toString()).join("");
+  return `${first}${rest}`;
 }
 function deriveMarketUserId(userId) {
   const bs = seededStream(userId, "market", 16);
@@ -40070,7 +40197,7 @@ function generateDeviceId() {
 }
 function deriveRotatingMachineId(baseMachineId, generation) {
   if (!Number.isFinite(generation) || generation <= 0) return baseMachineId;
-  return createHash3("sha256").update(`${baseMachineId}#machine${Math.floor(generation)}`, "utf8").digest("hex").slice(0, 32);
+  return createHash3("sha256").update(`${baseMachineId}#machine${Math.floor(generation)}`, "utf8").digest("hex");
 }
 var TRAE_DEFAULT_MAX_COMPLETION_TOKENS = 64e3;
 function resolveTraeMaxCompletionTokens() {
@@ -40310,9 +40437,9 @@ function classifyTraeError(status, body) {
     if (body.includes(marker)) return "quota-exceeded";
   }
   if (body.includes("4011") || body.includes('"code":4011')) {
-    // TRAE also uses 4011 for a rejected device fingerprint. Treating it as
-    // model rate limiting poisons modelRateLimits and hides a usable account.
-    return "device-fingerprint";
+    // 4011 在 TRAE CN 可能是瞬时限流；允许立即换号且不写入 1 小时 modelRateLimits，
+    // 所有账号都命中时返回可重试的 RATE_LIMIT，避免直接以 AUTH 中断会话。
+    return "transient-rate-4011";
   }
   if (status === 401) {
     for (const marker of SESSION_DEAD_MARKERS) {
@@ -40377,6 +40504,7 @@ function resolveChunkTimeoutMs5() {
 var TRAE_RATE_LIMIT_FALLBACK_MS = 36e5;
 var TRAE_MAX_ROTATE = 3;
 var TRAE_ROTATABLE_STREAM_ERROR = "TRAE_ROTATABLE_STREAM_ERROR";
+var TRAE_ROTATABLE_RATE_LIMIT = "TRAE_ROTATABLE_RATE_LIMIT";
 function isRotatableStreamError(code) {
   return code === 1005 || code === 4008;
 }
@@ -40539,9 +40667,6 @@ function httpErrorCode5(status) {
 }
 function traeStreamErrorMessage(code, message2, model) {
   const base = `trae: ${message2} (code=${code})`;
-  if (code === 4011) {
-    return `${base} —— TRAE 设备标识被拒绝，已停止重复重试。请重新登录该 Trae 账号后再试`;
-  }
   if (code !== 4001) return base;
   return `${base} \u2014\u2014 \u6A21\u578B\u300C${model}\u300D\u4E0D\u88AB\u4E0A\u6E38\u63A5\u53D7\uFF1A\u5B83\u901A\u5E38\u662F\u300C\u4EC5\u53EF\u89C1\u4F46\u4E0D\u53EF\u8C03\u7528\u300D\u7684\u81EA\u5B9A\u4E49\u6A21\u578B\uFF08\u9700\u5148\u5728 TRAE IDE \u5185\u81EA\u884C\u914D\u7F6E\u4F9B\u5E94\u5546\uFF09\uFF0C\u8BF7\u6539\u7528\u6A21\u578B\u5217\u8868\u4E2D\u7684\u5176\u5B83\u6A21\u578B`;
 }
@@ -40894,67 +41019,17 @@ var TraeAdapter = class extends LlmAdapter5 {
       credential = refreshed;
       response = await this.send(credential, body, options);
     }
+    const triedStreamAccounts = /* @__PURE__ */ new Set();
+    if (currentAccountId.length > 0) triedStreamAccounts.add(currentAccountId);
+    let rotateBudget = TRAE_MAX_ROTATE - 1;
     if (!response.ok) {
       let errorText = await response.text().catch(() => "");
       let lastStatus = response.status;
       let lastKind = classifyTraeError(response.status, errorText);
       if (this.options.accountPool && shouldRotateTraeAccount(lastKind)) {
-        const tried = /* @__PURE__ */ new Set();
-        if (currentAccountId) tried.add(currentAccountId);
-        const maxRotate = TRAE_MAX_ROTATE - 1;
-        for (let round = 0; round < maxRotate; round++) {
-          if (currentAccountId && recordsTraeRateLimit(lastKind)) {
-            await this.options.accountPool.updateModelRateLimit(
-              currentAccountId,
-              options.model,
-              Date.now() + TRAE_RATE_LIMIT_FALLBACK_MS
-            );
-          }
-          const next = await this.options.accountPool.getAvailableAccount(
-            this.product.id,
-            options.model,
-            tried
-          );
-          if (!next || tried.has(next.entry.id)) break;
-          tried.add(next.entry.id);
-          credential = next.credential;
-          currentAccountId = next.entry.id;
-          response = await this.send(credential, body, options);
-          if (response.ok) {
-            yield* this.consumeSse(response, options);
-            return;
-          }
-          errorText = await response.text().catch(() => "");
-          lastStatus = response.status;
-          lastKind = classifyTraeError(response.status, errorText);
-          if (!shouldRotateTraeAccount(lastKind)) break;
-        }
-        throw new LlmError8(
-          `trae: \u6A21\u578B ${options.model} \u6240\u6709\u8D26\u53F7\u5747\u4E0D\u53EF\u7528\uFF08${errorDetail5(errorText)}\uFF09`,
-          lastKind === "quota-exceeded" ? "QUOTA_EXCEEDED" : httpErrorCode5(lastStatus),
-          { status: lastStatus }
-        );
-      }
-      if (lastKind === "quota-exceeded") {
-        throw new LlmError8(`trae: \u79EF\u5206\u4E0D\u8DB3\uFF08${errorDetail5(errorText)}\uFF09`, "QUOTA_EXCEEDED", { status: lastStatus });
-      }
-      throw new LlmError8(`trae: ${errorDetail5(errorText)}`, httpErrorCode5(lastStatus), { status: lastStatus });
-    }
-    const triedStreamAccounts = /* @__PURE__ */ new Set();
-    if (currentAccountId.length > 0) triedStreamAccounts.add(currentAccountId);
-    let rotateBudget = TRAE_MAX_ROTATE - 1;
-    for (let attempt = 0; ; attempt++) {
-      try {
-        yield* this.consumeSse(response, options);
-        return;
-      } catch (error) {
-        if (error instanceof LlmError8 && error.code === TRAE_ROTATABLE_STREAM_ERROR) {
-          if (this.options.accountPool === void 0 || rotateBudget <= 0) {
-            throw new LlmError8(error.message, "QUOTA_EXCEEDED");
-          }
-          if (options.signal?.aborted) throw error;
+        while (rotateBudget > 0) {
           rotateBudget -= 1;
-          if (currentAccountId.length > 0) {
+          if (currentAccountId && recordsTraeRateLimit(lastKind)) {
             await this.options.accountPool.updateModelRateLimit(
               currentAccountId,
               options.model,
@@ -40966,20 +41041,101 @@ var TraeAdapter = class extends LlmAdapter5 {
             options.model,
             triedStreamAccounts
           );
-          if (next === null || next === void 0 || triedStreamAccounts.has(next.entry.id)) {
-            throw new LlmError8(error.message, "QUOTA_EXCEEDED");
-          }
+          if (!next || triedStreamAccounts.has(next.entry.id)) break;
           triedStreamAccounts.add(next.entry.id);
           credential = next.credential;
           currentAccountId = next.entry.id;
+          if (currentAccountId !== "") reportLedgerAccount(this.product.id, currentAccountId);
           response = await this.send(credential, body, options);
-          if (!response.ok) {
+          if (response.ok) break;
+          errorText = await response.text().catch(() => "");
+          lastStatus = response.status;
+          lastKind = classifyTraeError(response.status, errorText);
+          if (!shouldRotateTraeAccount(lastKind)) break;
+        }
+        if (!response.ok) {
+          if (lastKind === "transient-rate-4011") {
+            throw new LlmError8(
+              `trae: rate limit exceeded (${errorDetail5(errorText)})`,
+              "RATE_LIMIT",
+              { status: 429 }
+            );
+          }
+          throw new LlmError8(
+            `trae: \u6A21\u578B ${options.model} \u6240\u6709\u8D26\u53F7\u5747\u4E0D\u53EF\u7528\uFF08${errorDetail5(errorText)}\uFF09`,
+            lastKind === "quota-exceeded" ? "QUOTA_EXCEEDED" : httpErrorCode5(lastStatus),
+            { status: lastStatus }
+          );
+        }
+      }
+      if (!response.ok) {
+        if (lastKind === "transient-rate-4011") {
+          throw new LlmError8(
+            `trae: rate limit exceeded (${errorDetail5(errorText)})`,
+            "RATE_LIMIT",
+            { status: 429 }
+          );
+        }
+        if (lastKind === "quota-exceeded") {
+          throw new LlmError8(`trae: \u79EF\u5206\u4E0D\u8DB3\uFF08${errorDetail5(errorText)}\uFF09`, "QUOTA_EXCEEDED", { status: lastStatus });
+        }
+        throw new LlmError8(`trae: ${errorDetail5(errorText)}`, httpErrorCode5(lastStatus), { status: lastStatus });
+      }
+    }
+    for (let attempt = 0; ; attempt++) {
+      try {
+        yield* this.consumeSse(response, options);
+        return;
+      } catch (error) {
+        if (error instanceof LlmError8 && (error.code === TRAE_ROTATABLE_STREAM_ERROR || error.code === TRAE_ROTATABLE_RATE_LIMIT)) {
+          const isTransient4011 = error.code === TRAE_ROTATABLE_RATE_LIMIT;
+          const exhaustedCode = isTransient4011 ? "RATE_LIMIT" : "QUOTA_EXCEEDED";
+          const exhaustedOpts = isTransient4011 ? { status: 429 } : void 0;
+          if (this.options.accountPool === void 0 || rotateBudget <= 0 || options.signal?.aborted) {
+            throw new LlmError8(error.message, exhaustedCode, exhaustedOpts);
+          }
+          if (!isTransient4011 && currentAccountId.length > 0) {
+            await this.options.accountPool.updateModelRateLimit(
+              currentAccountId,
+              options.model,
+              Date.now() + TRAE_RATE_LIMIT_FALLBACK_MS
+            );
+          }
+          let switched = false;
+          while (rotateBudget > 0) {
+            rotateBudget -= 1;
+            const next = await this.options.accountPool.getAvailableAccount(
+              this.product.id,
+              options.model,
+              triedStreamAccounts
+            );
+            if (next === null || next === void 0 || triedStreamAccounts.has(next.entry.id)) {
+              break;
+            }
+            triedStreamAccounts.add(next.entry.id);
+            credential = next.credential;
+            currentAccountId = next.entry.id;
+            if (currentAccountId !== "") reportLedgerAccount(this.product.id, currentAccountId);
+            response = await this.send(credential, body, options);
+            if (response.ok) {
+              switched = true;
+              break;
+            }
             const text = await response.text().catch(() => "");
             const kind = classifyTraeError(response.status, text);
             if (!shouldRotateTraeAccount(kind)) {
               throw new LlmError8(`trae: ${errorDetail5(text)}`, httpErrorCode5(response.status), { status: response.status });
             }
-            continue;
+            if (recordsTraeRateLimit(kind) && currentAccountId.length > 0) {
+              await this.options.accountPool.updateModelRateLimit(
+                currentAccountId,
+                options.model,
+                Date.now() + TRAE_RATE_LIMIT_FALLBACK_MS
+              );
+            }
+          }
+          if (!switched) {
+            throw new LlmError8(error.message, exhaustedCode, exhaustedOpts);
           }
           continue;
         }
@@ -41219,9 +41375,12 @@ var TraeAdapter = class extends LlmAdapter5 {
                   if (ev.errorCode !== void 0 && ev.errorMessage !== void 0) {
                     const message2 = traeStreamErrorMessage(ev.errorCode, ev.errorMessage, options.model);
                     if (ev.errorCode === 4011) {
-                      // 4011 在 TRAE CN 也用于拒绝旧设备指纹。让外层重试器继续
-                      // 原样重放只会重复同一个错误，直接提示重新登录或修复设备号。
-                      throw new LlmError8(message2, "AUTH", { status: 401 });
+                      if (!gotAnyContent) {
+                        // 4011 属于瞬时限流：优先在流内无感切换到同渠道其他账号，
+                        // 不写入 1 小时 modelRateLimits；若所有账号都限流则抛 RATE_LIMIT 交由外层退避重试。
+                        throw new LlmError8(message2, TRAE_ROTATABLE_RATE_LIMIT, { status: 429 });
+                      }
+                      throw new LlmError8(message2, "RATE_LIMIT", { status: 429 });
                     }
                     if (isRotatableStreamError(ev.errorCode) && !gotAnyContent) {
                       throw new LlmError8(message2, TRAE_ROTATABLE_STREAM_ERROR);
@@ -49040,7 +49199,9 @@ async function fetchRaccoonDailyClaimStatus(product, credential, fetcher = fetch
     checkinDates: [],
     activityName: "每日积分",
     themeName: "",
-    endTime: ""
+    endTime: "",
+    requiresBrowser: !claimed,
+    note: claimed ? "" : "需在 Raccoon 官方领取页完成阿里云滑块验证"
   };
 }
 async function claimRaccoonDailyPoints(product, credential, fetcher = fetch) {
@@ -60460,6 +60621,14 @@ var FilePreferenceStore = class {
     this.logger = logger2;
   }
   kind = "file";
+  statVersion() {
+    try {
+      const st = statSyncChannelPack(this.path);
+      return `${st.mtimeMs}:${st.ctimeMs}:${st.size}:${st.ino}`;
+    } catch {
+      return "";
+    }
+  }
   load() {
     try {
       if (!existsSync7(this.path)) return DEFAULT_BADGE_PREFERENCE;
@@ -60741,6 +60910,14 @@ var FileAutoCheckinStore = class {
     this.logger = logger2;
   }
   kind = "file";
+  statVersion() {
+    try {
+      const st = statSyncChannelPack(this.path);
+      return `${st.mtimeMs}:${st.ctimeMs}:${st.size}:${st.ino}`;
+    } catch {
+      return "";
+    }
+  }
   load() {
     try {
       if (!existsSync8(this.path)) return { ...DEFAULT_AUTO_CHECKIN };
@@ -61306,7 +61483,9 @@ function registerChannelPackEndpoints(ctx, pool, codearts, buddy, workbuddy, lob
     claim: (provider) => handleMethod("credits.claimAll", { provider }),
     warn: (message2) => ctx.logger?.warn?.(message2)
   });
-  autoCheckin.start();
+  if (process.env.DSH_CHANNEL_PACK_DISABLE_BACKGROUND_TASKS !== "1") {
+    autoCheckin.start();
+  }
   ctx.effect?.(() => () => autoCheckin.stop(), "channel-pack: auto checkin");
   const usageBadge = createUsageBadge({
     collectBalances: (provider) => handleMethod("credits.balances", { provider }),
@@ -65335,11 +65514,12 @@ function createOpenAiGateway(options) {
         return;
       }
       const policy = request2.headers["x-tmf-routing"];
-      if (policy && path2 === "/v1/chat/completions") {
+      if (policy && (path2 === "/v1/chat/completions" || path2 === "/v1/responses")) {
         let rule;
         try { rule = JSON.parse(policy); } catch { /* invalid local option */ }
         if (rule?.mode === "balanced" || (rule?.mode === "preferred" && typeof rule.accountId === "string")) {
-          void requestRouting.run({ mode: rule.mode, accountId: rule.accountId }, handleChat, request2, response);
+          const handler = path2 === "/v1/responses" ? handleResponses : handleChat;
+          void requestRouting.run({ mode: rule.mode, accountId: rule.accountId }, handler, request2, response);
           return;
         }
       }
@@ -69699,30 +69879,32 @@ function apply(ctx, config = {}) {
       }
     }
   }
-  pool.listAllAccounts().then((accounts) => {
-    if (accounts.length === 0) return;
-    void refreshAllCredentials();
-    const refreshTimer = setInterval(() => void refreshAllCredentials(), REFRESH_INTERVAL_MS);
-    refreshTimer.unref?.();
-    ctx.effect(() => () => {
-      clearInterval(refreshTimer);
-      service.stop();
-      buddy.stop();
-      workbuddy.stop();
-      lobsterai.stop();
-      qoder.stop();
-      qoderCn.stop();
-      trae.stop();
-      cline.stop();
-      loomy.stop();
-      zcode.stop();
-      zcodeAdapter.stop();
-    }, "channel-pack: multi-account refresh scheduler");
-  }).catch((error) => {
-    ctx.logger?.warn?.(
-      `[channel-pack] \u591A\u8D26\u53F7\u7EED\u671F\u8C03\u5EA6\u5668\u542F\u52A8\u5931\u8D25\uFF08\u672C\u6B21\u4F1A\u8BDD\u4E0D\u4F1A\u81EA\u52A8\u7EED\u671F\uFF09\uFF1A${error instanceof Error ? error.message : String(error)}`
-    );
-  });
+  if (process.env.DSH_CHANNEL_PACK_DISABLE_BACKGROUND_TASKS !== "1") {
+    pool.listAllAccounts().then((accounts) => {
+      if (accounts.length === 0) return;
+      void refreshAllCredentials();
+      const refreshTimer = setInterval(() => void refreshAllCredentials(), REFRESH_INTERVAL_MS);
+      refreshTimer.unref?.();
+      ctx.effect(() => () => {
+        clearInterval(refreshTimer);
+        service.stop();
+        buddy.stop();
+        workbuddy.stop();
+        lobsterai.stop();
+        qoder.stop();
+        qoderCn.stop();
+        trae.stop();
+        cline.stop();
+        loomy.stop();
+        zcode.stop();
+        zcodeAdapter.stop();
+      }, "channel-pack: multi-account refresh scheduler");
+    }).catch((error) => {
+      ctx.logger?.warn?.(
+        `[channel-pack] \u591A\u8D26\u53F7\u7EED\u671F\u8C03\u5EA6\u5668\u542F\u52A8\u5931\u8D25\uFF08\u672C\u6B21\u4F1A\u8BDD\u4E0D\u4F1A\u81EA\u52A8\u7EED\u671F\uFF09\uFF1A${error instanceof Error ? error.message : String(error)}`
+      );
+    });
+  }
   ctx.effect(() => () => {
     service.stop();
     buddy.stop();

@@ -222,6 +222,7 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
+        await app.state.web.bridge.aclose()
         await app.state.upstream.aclose()
 
 
