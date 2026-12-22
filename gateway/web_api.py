@@ -55,7 +55,11 @@ RETIRED_CHANNELS = ("loomy",)
 # 去调 bridge，页面表现为「账号消失了」或「操作失败」。
 LOCAL_CHANNELS = frozenset({"antigravity", "gemini_api", "chatgpt"})
 COOKIE = "gateway_ui_session"
-TTL = 8 * 3600
+# 桌面端与网页端常驻后台运行（挂机过夜、数天不关窗口）：原 8 小时硬过期且不续期，
+# 挂后台一晚回到前台就会弹「连接本机网关」并锁住所有按钮。改为 30 天滑动会话。
+TTL = 30 * 24 * 3600
+SESSION_RENEW_INTERVAL = 3600
+MAX_SESSIONS = 64
 RELEASE_PAGE = "https://github.com/a-freshcat/turn-model-free/releases"
 LATEST_RELEASE_API = "https://api.github.com/repos/a-freshcat/turn-model-free/releases/latest"
 
@@ -580,6 +584,53 @@ def same_origin(request: Request) -> bool:
     return request.headers.get("origin") == str(request.base_url).rstrip("/")
 
 
+def session_cookie_header(session: str, *, secure: bool) -> bytes:
+    """构造与 Response.set_cookie 一致的 HttpOnly / SameSite=strict 会话 Cookie 头。"""
+    from http.cookies import SimpleCookie
+    jar = SimpleCookie()
+    jar[COOKIE] = session
+    morsel = jar[COOKIE]
+    morsel["httponly"] = True
+    morsel["max-age"] = TTL
+    morsel["path"] = "/"
+    morsel["samesite"] = "strict"
+    if secure:
+        morsel["secure"] = True
+    return morsel.OutputString().encode("latin-1")
+
+
+class SessionCookieRenewalMiddleware:
+    """为滑动续期的 UI 会话自动附带刷新后的 Set-Cookie，不缓冲流式响应体。"""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        async def send_with_renewal(message):
+            if message.get("type") == "http.response.start":
+                renew = scope.get("state", {}).get("renew_ui_session")
+                if isinstance(renew, str) and renew:
+                    headers = list(message.get("headers") or [])
+                    cookie_prefix = f"{COOKIE}=".encode("latin-1")
+                    has_session_cookie = any(
+                        name.lower() == b"set-cookie" and value.startswith(cookie_prefix)
+                        for name, value in headers
+                    )
+                    if not has_session_cookie:
+                        headers.append((
+                            b"set-cookie",
+                            session_cookie_header(renew, secure=scope.get("scheme") == "https"),
+                        ))
+                        message = {**message, "headers": headers}
+            await send(message)
+
+        await self.app(scope, receive, send_with_renewal)
+
+
 def authorized(request: Request) -> bool:
     scheme, _, value = request.headers.get("authorization", "").partition(" ")
     # 带了 Origin 就必须是本机页面发出的。状态变更（POST）尤其如此：只认 Bearer
@@ -594,9 +645,17 @@ def authorized(request: Request) -> bool:
     now = time.monotonic()
     manager.sessions = {key: end for key, end in manager.sessions.items() if end > now}
     session = request.cookies.get(COOKIE, "")
-    return manager.sessions.get(session, 0) > now and (
-        request.method in {"GET", "HEAD"} or same_origin(request)
-    )
+    expiry = manager.sessions.get(session, 0)
+    if expiry <= now:
+        return False
+    if request.method not in {"GET", "HEAD"} and not same_origin(request):
+        return False
+    # 滑动续期：活跃使用或长时间挂后台切回前台时，自动顺延服务端会话与浏览器 Cookie Max-Age；
+    # 每小时最多写回一次 Set-Cookie，避免 15 秒轮询反复下发响应头。
+    if expiry - now <= TTL - SESSION_RENEW_INTERVAL:
+        manager.sessions[session] = now + TTL
+        request.state.renew_ui_session = session
+    return True
 
 
 def guard_rejection(request: Request):
@@ -1846,8 +1905,10 @@ async def login(body: SessionInput, request: Request):
             manager.bootstrap = ""
         now = time.monotonic()
         manager.sessions = {key: expiry for key, expiry in manager.sessions.items() if expiry > now}
-        if len(manager.sessions) >= 64:
-            return failure("会话过多，请稍后再试", 429)
+        # 长周期会话下达到上限时淘汰最早过期的一条，避免挂机多日/反复重连后被 429 锁死。
+        while len(manager.sessions) >= MAX_SESSIONS:
+            oldest = min(manager.sessions, key=manager.sessions.get)
+            manager.sessions.pop(oldest, None)
         session = secrets.token_urlsafe(32)
         manager.sessions[session] = now + TTL
     response = JSONResponse({"ok": True})

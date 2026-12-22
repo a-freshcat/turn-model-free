@@ -1,5 +1,22 @@
 # 版本变更
 
+## v1.7.1 — 2026-12-23
+
+### 修复华为 CodeArts 并发续期假阳性 `STS5.1806`
+
+- 修复 `CodeArtsAuth.refreshAll` 与 `refreshAccountCredential` 在换票后、落盘前的锁释放竞态：将「同步磁盘 → 读取凭据 → 华为换票 → `credentials.set` 写盘 → 回写池有效期」全链路收口到进程内队列 + 跨进程文件锁（`~/.dsh/channel-pack/.locks/codearts-refresh-*.lock`），杜绝重启首屏或双进程并发重复消费一次性 `refresh_token`。
+- `pack_bridge.mjs` 查询 CodeArts 积分遇到 `APIG.0602` 自动续期前先比对磁盘 `access_key_id`：若后台已完成续期则直接重查积分，不再多余 `force: true` 强刷；确实需要续期时传递 `failedAccessKeyId` 进行锁内去重，并在偶发外部抢跑时增加磁盘重同步自愈。
+
+### 修复控制台长时间挂后台需重新输入网关密钥
+
+- 控制台会话有效期由固定 8 小时改为 **30 天滑动会话**（`web_api.py`），并通过 `SessionCookieRenewalMiddleware`（`main.py`）在活跃访问或后台切回前台时自动顺延服务端会话与 `HttpOnly; SameSite=strict` Cookie；达到会话上限时淘汰最早过期条目，不再返回 429 锁死重连。
+- 前端（`web/console.mjs`）新增 `401` 单飞静默续签与原请求自动重试：仅在页面内存保留当次已认证密钥（不落盘 `localStorage`），即使休眠丢失 Cookie 或本机重启（密钥未变），切回前台或直接点击按钮也能无感恢复，无需重输网关密钥。
+
+### 优化商汤 Raccoon（小浣熊）签到页跳转与过滑块体验
+
+- `openRaccoonClaim`（`scripts/pack_bridge.mjs`）改为按账号使用独立持久化 Profile（`~/.dsh/raccoon-profiles/<accountId>`），仅在首次打开或令牌变化时通过后台瞬时 `--headless=new` 写入含 `office_identity` 与 30 天有效期的持久化 Cookie，随后以**完全普通、不带 `--remote-debugging-port`** 的可见 Chrome 打开签到页，兼顾「点击直达对应账号免重登」与规避阿里云滑块 2.0 自动化风控。
+- 为小浣熊与阿里云验证码域名（`*.xiaohuanxiong.com`、`*.alicdn.com`、`*.aliyuncs.com`、`*.aliyun.com`）添加 `--proxy-bypass-list` 直连绕过系统代理，避免国内滑块被代理到高风险 IP 池。
+
 ## v1.7.0 — 2026-12-22
 
 ### 新增 ChatGPT (Codex) 原生渠道

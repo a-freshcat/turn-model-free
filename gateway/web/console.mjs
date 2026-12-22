@@ -68,9 +68,43 @@ themeBtn.addEventListener('click', () => {
 
 /* ---------------------------------------------------------------- 请求 */
 let connected = false
+let connectRequired = false
+// 仅保留在当前页面内存（绝不写入 localStorage）：用于长时间挂后台后 Cookie 失效、
+// WebView2 休眠清会话或本机网关重启但密钥未变时静默重签会话，避免点任何按钮被弹窗拦住。
+let sessionKey = ''
+let reconnecting = null
+
+async function renewSessionIfPossible() {
+  if (!sessionKey) return false
+  if (!reconnecting) {
+    reconnecting = (async () => {
+      try {
+        const response = await fetch('/ui/session', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: {
+            'Content-Type': 'application/json',
+            Origin: location.origin,
+          },
+          body: JSON.stringify({ key: sessionKey }),
+        })
+        if (!response.ok) {
+          if (response.status === 401 || response.status === 403) sessionKey = ''
+          return false
+        }
+        return true
+      } catch {
+        return false
+      } finally {
+        reconnecting = null
+      }
+    })()
+  }
+  return reconnecting
+}
 
 async function api(path, options = {}) {
-  const { body, headers, ...rest } = options
+  const { body, headers, _retried = false, ...rest } = options
   const response = await fetch(path, {
     credentials: 'same-origin',
     ...rest,
@@ -80,6 +114,11 @@ async function api(path, options = {}) {
     },
     ...(body === undefined ? {} : { body }),
   })
+  if (response.status === 401 && path !== '/ui/session' && !_retried && sessionKey) {
+    if (await renewSessionIfPossible()) {
+      return api(path, { ...options, _retried: true })
+    }
+  }
   const text = await response.text()
   let data = null
   try { data = text ? JSON.parse(text) : null } catch { data = null }
@@ -87,6 +126,12 @@ async function api(path, options = {}) {
     const message = data?.error?.message || data?.detail || `HTTP ${response.status}`
     const error = new Error(message)
     error.status = response.status
+    if (response.status === 401 && path !== '/ui/session' && connected) {
+      connected = false
+      renderStatus()
+      renderPollNote()
+      requireConnect('网关会话已失效，请重新输入网关密钥。')
+    }
     throw error
   }
   return data
@@ -1553,7 +1598,10 @@ async function loadInner({ cold, credits }) {
       statuses: model.statuses,
       protection: guardReply && guardReply.ok !== false ? guardReply : null,
     }
+    if (model.api_key) sessionKey = model.api_key
     connected = true
+    connectRequired = false
+    connectScrim.hidden = true
     lastHotAt = Date.now()
     renderAll()
     renderPollNote()
@@ -1632,6 +1680,7 @@ async function exchangeBootstrap() {
       headers: { Origin: location.origin },
       body: JSON.stringify({ bootstrap: bootstrapToken }),
     })
+    connectRequired = false
     connectScrim.hidden = true
     await load({ cold: true, credits: 'auto' })
     startTimers()
@@ -1655,7 +1704,8 @@ $('copy-key-path').addEventListener('click', async event => {
 })
 
 function requireConnect(message = '') {
-  connectError.textContent = message
+  if (message || !connectRequired) connectError.textContent = message
+  connectRequired = true
   connectScrim.hidden = false
   setTimeout(() => $('connect-key').focus(), 0)
 }
@@ -1666,14 +1716,18 @@ $('connect-form').addEventListener('submit', async event => {
   button.disabled = true
   connectError.textContent = ''
   try {
+    const submittedKey = $('connect-key').value
     await api('/ui/session', {
       method: 'POST',
       headers: { Origin: location.origin },
-      body: JSON.stringify({ key: $('connect-key').value }),
+      body: JSON.stringify({ key: submittedKey }),
     })
+    if (submittedKey) sessionKey = submittedKey
     $('connect-key').value = ''
+    connectRequired = false
     connectScrim.hidden = true
     await load({ cold: true, credits: 'auto' })
+    startTimers()
   } catch (error) {
     connectError.textContent = error.message
   } finally {
@@ -2015,7 +2069,7 @@ function startTimers() {
     }
   }, TICK_MS)
   coldTimer = setInterval(() => {
-    if (!connected) return
+    if (!connected && connectRequired) return
     const now = Date.now()
     if (now - lastColdAt >= COLD_MS) {
       void load({ cold: true, credits: creditsMode === 'auto' && creditsDue(now) ? 'auto' : 'skip' })

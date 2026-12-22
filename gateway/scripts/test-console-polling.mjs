@@ -276,18 +276,42 @@ function rpcPayload(method, payload) {
   return { ok: true, value: {} }
 }
 
+let sessionExpired = false
+let rejectSessionKey = false
+
 function fakeFetch(url, options = {}) {
   const method = options.method || 'GET'
   const body = options.body ? JSON.parse(options.body) : null
-  requests.push({ url, method, rpc: body?.method || '' })
+  requests.push({ url, method, rpc: body?.method || '', body })
+  if (url.startsWith('/ui/session')) {
+    if (rejectSessionKey && body?.key) {
+      return Promise.resolve({
+        ok: false,
+        status: 401,
+        text: () => Promise.resolve(JSON.stringify({ ok: false, error: { message: '网关密钥无效' } })),
+      })
+    }
+    sessionExpired = false
+    return Promise.resolve({
+      ok: true,
+      status: 200,
+      text: () => Promise.resolve(JSON.stringify({ ok: true })),
+    })
+  }
+  if (sessionExpired) {
+    return Promise.resolve({
+      ok: false,
+      status: 401,
+      text: () => Promise.resolve(JSON.stringify({ ok: false, error: { message: '请先连接本机网关' } })),
+    })
+  }
   let payload
   if (url.startsWith('/ui/quota')) payload = quotaPayload()
   else if (url.startsWith('/ui/state')) {
     payload = { ok: true, accounts: [{ id: 'local-a', status: 'active', in_flight: 0, max_concurrency: 2 }], models: ['gemini-2-flash'] }
   } else if (url.startsWith('/ui/protection')) {
     payload = { ok: true, paused: false, active_requests: 0, max_active_requests: 2, max_dispatch_per_minute: 20 }
-  } else if (url.startsWith('/ui/session')) payload = { ok: true }
-  else if (url === '/ui/update-check') payload = {
+  } else if (url === '/ui/update-check') payload = {
     current_version: '1.5.5', latest_version: '1.5.6', update_available: true, can_install: true,
   }
   else if (url.startsWith('/ui/rpc')) payload = rpcPayload(body?.method, body?.payload)
@@ -551,6 +575,42 @@ if (desktop) {
     item => item.url === '/ui/update-apply' && item.method === 'POST')
     && /即将重启/.test(elementFor('update-status').textContent))
 }
+
+/* 长时间挂后台后会话过期（Cookie 丢失或本机重启但密钥未变）：
+   1. 回到前台时单飞静默换取新会话并无感重试，绝不弹「连接本机网关」；
+   2. 直接点任意功能按钮遇 401 时自动续签并完成点击动作；
+   3. 真正换过网关密钥导致续签失败时，才弹出输入网关密钥遮罩。 */
+reset()
+sessionExpired = true
+elementFor('connect-scrim').hidden = true
+documentStub.hidden = false
+documentStub.listeners.visibilitychange?.forEach(handler => handler())
+await new Promise(resolve => setImmediate(resolve))
+await new Promise(resolve => setImmediate(resolve))
+check('挂后台切回遇 401 只静默发一次 /ui/session',
+  requests.filter(item => item.url === '/ui/session').length, 1)
+check('静默续签后不弹出网关密钥遮罩', elementFor('connect-scrim').hidden, true)
+ok('静默续签后热数据重试成功',
+  requests.filter(item => item.url === '/ui/quota').length >= 2)
+
+reset()
+alerts.length = 0
+sessionExpired = true
+await elementFor('check-update').listeners.click[0]()
+await new Promise(resolve => setImmediate(resolve))
+check('点按钮遇 401 会静默续签一次并重试成功',
+  requests.filter(item => item.url === '/ui/session').length, 1)
+check('点按钮静默续签后保持未弹遮罩', elementFor('connect-scrim').hidden, true)
+ok('点按钮静默续签后直接显示结果', /v1\.5\.6/.test(elementFor('update-status').textContent))
+
+reset()
+sessionExpired = true
+rejectSessionKey = true
+await elementFor('check-update').listeners.click[0]()
+await new Promise(resolve => setImmediate(resolve))
+check('网关密钥真失效时弹出重新输入网关遮罩', elementFor('connect-scrim').hidden, false)
+sessionExpired = false
+rejectSessionKey = false
 
 console.log('')
 if (failures.length) {

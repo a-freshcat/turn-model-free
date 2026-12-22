@@ -14,12 +14,13 @@
 //
 // pack.js 装在用户目录下，是已安装插件的产物。本进程只读它，不改任何文件；
 // 裸包名 @deepseek-ai/* 通过 pack_loader.mjs 的解析钩子指向 DSH app 自带实现。
+import { createHash } from 'node:crypto'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import {
-  mkdtempSync, existsSync, readFileSync, writeFileSync, renameSync, mkdirSync,
+  existsSync, readFileSync, writeFileSync, renameSync, mkdirSync, rmSync,
 } from 'node:fs'
 import { createRequire } from 'node:module'
-import { homedir, tmpdir } from 'node:os'
+import { homedir } from 'node:os'
 import net from 'node:net'
 import path from 'node:path'
 import readline from 'node:readline'
@@ -569,6 +570,10 @@ async function qoderCheckinStatus(token, product) {
 
 const RACCOON_CLAIM_URL = 'https://xiaohuanxiong.com/work'
 const RACCOON_BROWSER_TIMEOUT_MS = 12000
+// 国内小浣熊与阿里云智能验证码 2.0（region: "cn"）走直连，避免被本机海外/机场代理
+// 拖入高风险机房 IP 池，导致真人手动滑块完成后仍被判 1000201 / 1000202。
+const RACCOON_PROXY_BYPASS = '*.xiaohuanxiong.com;xiaohuanxiong.com;*.alicdn.com;*.aliyuncs.com;*.aliyun.com'
+const RACCOON_COOKIE_TTL_SECONDS = 30 * 24 * 3600
 
 function raccoonBrowserPath() {
   const configured = process.env.RACCOON_BROWSER_PATH
@@ -588,7 +593,57 @@ function sleep(ms) {
   return new Promise(resolve => setTimeout(resolve, ms))
 }
 
-async function raccoonDevtoolsPort(profile) {
+function raccoonProfileDir(accountId) {
+  const safeId = String(accountId).replace(/[^A-Za-z0-9._-]/g, '_')
+  const dir = path.join(ATTACHMENTS_HOME, 'raccoon-profiles', safeId)
+  mkdirSync(dir, { recursive: true })
+  return dir
+}
+
+function raccoonCookieFingerprint(cookies) {
+  const hash = createHash('sha256')
+  for (const [name, value] of cookies) {
+    hash.update(`${name}=${value}\0`)
+  }
+  return hash.digest('hex')
+}
+
+function readRaccoonCookieMarker(profile) {
+  try {
+    const raw = JSON.parse(readFileSync(path.join(profile, '.tmf-cookie-sync.json'), 'utf8'))
+    return typeof raw?.hash === 'string' ? raw.hash : ''
+  } catch {
+    return ''
+  }
+}
+
+function writeRaccoonCookieMarker(profile, hash) {
+  try {
+    writeFileSync(
+      path.join(profile, '.tmf-cookie-sync.json'),
+      JSON.stringify({ hash, updatedAt: Date.now() }),
+      'utf8',
+    )
+  } catch {
+    // 标记写失败不影响已持久化的浏览器 Cookie，下次最多重新同步一次。
+  }
+}
+
+async function waitForChildExit(child, timeoutMs = 6000) {
+  if (child.exitCode !== null || child.killed) return true
+  return await new Promise((resolve) => {
+    const done = (ok) => {
+      clearTimeout(timer)
+      child.off('exit', onExit)
+      resolve(ok)
+    }
+    const onExit = () => done(true)
+    const timer = setTimeout(() => done(false), timeoutMs)
+    child.once('exit', onExit)
+  })
+}
+
+async function raccoonDevtoolsPort(profile, child) {
   const marker = path.join(profile, 'DevToolsActivePort')
   for (let attempt = 0; attempt < 120; attempt += 1) {
     try {
@@ -596,6 +651,9 @@ async function raccoonDevtoolsPort(profile) {
       if (Number.isInteger(port) && port > 0 && port < 65536) return port
     } catch {
       // Chrome writes DevToolsActivePort after the process starts.
+    }
+    if (child && child.exitCode !== null) {
+      return null
     }
     await sleep(100)
   }
@@ -675,6 +733,68 @@ async function raccoonCdp(url) {
   return { call, close: () => socket.close() }
 }
 
+/**
+ * 仅在首次打开该账号或令牌刷新变化时，用无界面 headless Chrome 把持久化 Cookie
+ * 写入该账号专属 Profile 并立即退出；随后用完全普通的无调试参数 Chrome 打开页面，
+ * 既做到点击即进对应账号免重登，又不让可见浏览器带着 --remote-debugging-port 撞风控。
+ */
+async function syncRaccoonProfileCookies(browser, profile, cookies, fingerprint) {
+  const markerFile = path.join(profile, 'DevToolsActivePort')
+  try { rmSync(markerFile, { force: true }) } catch { /* ignore */ }
+  const child = spawn(browser, [
+    '--headless=new',
+    '--remote-debugging-port=0',
+    `--user-data-dir=${profile}`,
+    '--no-first-run',
+    '--no-default-browser-check',
+    '--disable-gpu',
+    '--lang=zh-CN',
+    `--proxy-bypass-list=${RACCOON_PROXY_BYPASS}`,
+    'about:blank',
+  ], { stdio: 'ignore', windowsHide: true })
+  try {
+    const port = await raccoonDevtoolsPort(profile, child)
+    // 若该账号专属 Chrome 窗口已处于打开状态，headless 会把启动转交后立即退出（port=null），
+    // 直接跳过 Cookie 同步，由下一步打开/切到已有窗口即可。
+    if (port === null) return false
+    const target = await raccoonDevtoolsTarget(port)
+    const cdp = await raccoonCdp(target.webSocketDebuggerUrl)
+    try {
+      await cdp.call('Network.enable')
+      const expires = Math.floor(Date.now() / 1000) + RACCOON_COOKIE_TTL_SECONDS
+      for (const [name, value] of cookies) {
+        if (value === '') continue
+        const result = await cdp.call('Network.setCookie', {
+          url: 'https://xiaohuanxiong.com/',
+          name,
+          value,
+          domain: '.xiaohuanxiong.com',
+          path: '/',
+          secure: true,
+          expires,
+        })
+        if (result.success === false) throw new Error(`Raccoon 账号会话写入失败（${name}）`)
+      }
+      // 通知浏览器优雅退出以把 SQLite Cookies 刷盘并释放 Profile 锁。
+      await cdp.call('Browser.close').catch(() => {})
+    } finally {
+      cdp.close()
+    }
+    const exited = await waitForChildExit(child, 6000)
+    if (!exited) {
+      try { child.kill() } catch { /* ignore */ }
+      await waitForChildExit(child, 2000)
+    }
+    try { rmSync(markerFile, { force: true }) } catch { /* ignore */ }
+    await sleep(150)
+    writeRaccoonCookieMarker(profile, fingerprint)
+    return true
+  } catch (error) {
+    try { child.kill() } catch { /* ignore */ }
+    throw error
+  }
+}
+
 async function openRaccoonClaim(payload) {
   if (credentialsReady === 'unavailable' || credentialsReady.startsWith('memory-fallback:')) {
     throw new Error('账号凭据存储不可用，无法打开指定 Raccoon 账号')
@@ -694,46 +814,44 @@ async function openRaccoonClaim(payload) {
   const browser = raccoonBrowserPath()
   if (!browser) throw new Error('找不到 Chrome 或 Edge，请设置 RACCOON_BROWSER_PATH')
 
-  const profile = mkdtempSync(path.join(tmpdir(), 'tmf-raccoon-'))
-  const child = spawn(browser, [
-    '--remote-debugging-port=0',
+  const profile = raccoonProfileDir(accountId)
+  const officeIdentity = (typeof credential?.office_identity === 'string' && credential.office_identity.trim())
+    ? credential.office_identity.trim()
+    : 'personal'
+  const cookies = [
+    ['xhx_token', accessToken],
+    ['raccoon_token', accessToken],
+    ['raccoon_refresh_token', credential?.refresh_token ?? credential?.refreshToken ?? ''],
+    ['user_id', String(credential?.user_id ?? credential?.userId ?? '')],
+    ['user_name', String(credential?.nickname ?? account.nickname ?? '')],
+    ['office_identity', officeIdentity],
+  ]
+  const fingerprint = raccoonCookieFingerprint(cookies)
+  const cookiesDb = path.join(profile, 'Default', 'Network', 'Cookies')
+  const legacyCookiesDb = path.join(profile, 'Default', 'Cookies')
+  const hasPersistedCookies = existsSync(cookiesDb) || existsSync(legacyCookiesDb)
+  if (!hasPersistedCookies || readRaccoonCookieMarker(profile) !== fingerprint) {
+    await syncRaccoonProfileCookies(browser, profile, cookies, fingerprint)
+  }
+
+  // 以完全普通的无调试参数模式打开该账号专属持久 Profile，避免阿里云滑块 2.0 误判自动化环境。
+  const visible = spawn(browser, [
     `--user-data-dir=${profile}`,
     '--no-first-run',
     '--no-default-browser-check',
     '--window-size=1400,950',
     '--lang=zh-CN',
-    'about:blank',
+    `--proxy-bypass-list=${RACCOON_PROXY_BYPASS}`,
+    RACCOON_CLAIM_URL,
   ], { stdio: 'ignore', detached: true, windowsHide: false })
-  child.unref?.()
-  const port = await raccoonDevtoolsPort(profile)
-  const target = await raccoonDevtoolsTarget(port)
-  const cdp = await raccoonCdp(target.webSocketDebuggerUrl)
-  try {
-    await cdp.call('Page.enable')
-    await cdp.call('Network.enable')
-    await cdp.call('Page.navigate', { url: 'https://xiaohuanxiong.com/' })
-    await sleep(700)
-    const cookies = [
-      ['xhx_token', accessToken],
-      ['raccoon_token', accessToken],
-      ['raccoon_refresh_token', credential?.refresh_token ?? credential?.refreshToken ?? ''],
-      ['user_id', String(credential?.user_id ?? credential?.userId ?? '')],
-      ['user_name', String(credential?.nickname ?? account.nickname ?? '')],
-    ]
-    for (const [name, value] of cookies) {
-      if (value === '') continue
-      const result = await cdp.call('Network.setCookie', {
-        name, value, domain: '.xiaohuanxiong.com', path: '/', secure: true,
-      })
-      if (result.success === false) throw new Error(`Raccoon 账号会话写入失败（${name}）`)
-    }
-    await cdp.call('Page.navigate', { url: RACCOON_CLAIM_URL })
-    await sleep(900)
-    await cdp.call('Page.bringToFront')
-  } finally {
-    cdp.close()
+  visible.unref?.()
+  return {
+    ok: true,
+    accountId,
+    nickname: account.nickname || credential?.nickname || '',
+    url: RACCOON_CLAIM_URL,
+    profile,
   }
-  return { ok: true, accountId, nickname: account.nickname || credential?.nickname || '', url: RACCOON_CLAIM_URL }
 }
 
 const handlers = {
@@ -910,6 +1028,28 @@ const handlers = {
   },
   async 'credits.balances'(payload) {
     const provider = PACK_PROVIDER(payload?.provider ?? '')
+    const readCodeArtsAk = async (credentialRef) => {
+      if (typeof credentialRef !== 'string' || !credentialRef) return ''
+      try {
+        const resolved = await ctx.credentials.resolve(credentialRef)
+        const parsed = resolved?.value ? JSON.parse(resolved.value) : null
+        return typeof parsed?.access_key_id === 'string' ? parsed.access_key_id : ''
+      } catch {
+        return ''
+      }
+    }
+    const preAkById = new Map()
+    if (provider === 'codearts') {
+      const preListed = await rpc('account.list', { provider: 'codearts' }).catch(() => null)
+      for (const account of preListed?.accounts ?? []) {
+        if (account?.id && account?.credentialRef) {
+          preAkById.set(account.id, {
+            credentialRef: account.credentialRef,
+            accessKeyId: await readCodeArtsAk(account.credentialRef),
+          })
+        }
+      }
+    }
     const value = await rpc('credits.balances', payload)
     if (provider !== 'codearts' || !Array.isArray(value?.accounts)) return value
     const expired = value.accounts.filter((row) =>
@@ -918,8 +1058,9 @@ const handlers = {
       && /APIG\.0602|security token has expired/i.test(row.error),
     )
     if (expired.length === 0) return value
-    // CodeArts 的 security_token 仅 2 小时有效；查积分遇到 APIG.0602 时先同步磁盘
-    // 并按需续期一次再重查，避免电脑休眠或后台续期尚未触发时被控制台误标为「需重登」。
+    // CodeArts 的 security_token 仅 2 小时有效；查积分遇到 APIG.0602 时先同步磁盘：
+    // 若启动首轮 refreshAll 或另一进程已在途中换好了新令牌，则直接重查积分，不再强刷，
+    // 避免与一次性 refresh_token 轮换撞出假阳性 STS5.1806。
     await ctx.credentials?.syncFromDisk?.(true)
     const listed = await rpc('account.list', { provider: 'codearts' }).catch(() => null)
     const byId = new Map((listed?.accounts ?? []).map((row) => [row.id, row]))
@@ -928,11 +1069,29 @@ const handlers = {
     for (const row of expired) {
       const account = byId.get(row.accountId)
       if (account && account.refreshable === false) continue
+      const snapshot = preAkById.get(row.accountId)
+      const credRef = account?.credentialRef || snapshot?.credentialRef || ''
+      const prevAk = snapshot?.accessKeyId || ''
+      const currentAk = await readCodeArtsAk(credRef)
+      if (prevAk && currentAk && currentAk !== prevAk) {
+        refreshedAny = true
+        continue
+      }
       try {
-        await rpc('account.refresh', { accountId: row.accountId, force: true })
+        await rpc('account.refresh', {
+          accountId: row.accountId,
+          force: true,
+          ...(prevAk ? { failedAccessKeyId: prevAk } : {}),
+        })
         refreshedAny = true
       } catch (error) {
         const message = String(error?.message ?? error)
+        await ctx.credentials?.syncFromDisk?.(true)
+        const latestAk = await readCodeArtsAk(credRef)
+        if (prevAk && latestAk && latestAk !== prevAk) {
+          refreshedAny = true
+          continue
+        }
         pushLog('warn', `[channel-pack] codearts credits.balances 自动续期 ${row.accountId} 失败: ${message}`)
         refreshErrors.set(row.accountId, message)
       }

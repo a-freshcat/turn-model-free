@@ -119,12 +119,118 @@ test('pack_bridge, pack_gateway, and pack.js wire disk sync, APIG.0602 auto-refr
   assert.match(bridgeSrc, /wrapFreshCredentials\(service,\s*CREDENTIALS_FILE\)/)
   assert.match(gatewaySrc, /wrapFreshCredentials\(service,\s*credentialsFile\)/)
   assert.match(bridgeSrc, /async 'credits\.balances'\(payload\)/)
-  assert.match(bridgeSrc, /account\.refresh', \{ accountId: row\.accountId, force: true \}/)
+  assert.match(bridgeSrc, /rpc\('account\.refresh',\s*\{\s*accountId:\s*row\.accountId,\s*force:\s*true,[\s\S]*?failedAccessKeyId/)
+  assert.match(bridgeSrc, /if \(prevAk && currentAk && currentAk !== prevAk\)/)
 
   // pack.js CodeArtsAdapter 必须把 currentAccountId 传给 refresh()，避免 2 号账号 401 错刷 1 号账号
   assert.match(packSrc, /this\.options\.refresh\(currentAccountId \|\| void 0,\s*\{\s*force:\s*true,\s*failedCredential:\s*credential\s*\}\)/)
   assert.match(packSrc, /refresh:\s*async \(accountId,\s*opts\) => \{/)
   assert.match(packSrc, /pool\.listAccountsByProvider\("codearts"\)\.find\(\(account\) => account\.id === accountId\)/)
   assert.match(packSrc, /syncFromDisk\?\.\(true\)/)
-  assert.match(packSrc, /codearts\.refreshAccountCredential\(entry\.credentialRef, pool, entry\.id, \{\s*force: req\.force === true\s*\}\)/)
+  assert.match(packSrc, /codearts\.refreshAccountCredential\(entry\.credentialRef, pool, entry\.id, \{\s*force: req\.force === true,[\s\S]*?failedAccessKeyId/)
+  assert.match(packSrc, /async function withCodeArtsCrossProcessLock\(refName, fn/)
+  assert.match(packSrc, /recoverRotatedCredentialFromDisk\(refName, failedCredential/)
+
+  // 关键防竞态断言：refreshAll 必须把 refreshAccountWithReconcile（含 save 落盘）整体包在
+  // queueFor + withCodeArtsCrossProcessLock 内，绝不能在 save() 之前就释放锁。
+  const refreshAllStart = packSrc.indexOf('  async refreshAll(pool) {')
+  const refreshAllBlock = packSrc.slice(refreshAllStart, refreshAllStart + 2600)
+  assert.ok(refreshAllStart > 0)
+  assert.match(refreshAllBlock, /this\.queueFor\(entry\.credentialRef\)\.run\(\(\) => withCodeArtsCrossProcessLock\(entry\.credentialRef/)
+  assert.match(refreshAllBlock, /refresh: \(c\) => this\.refreshCredential\(c\),/)
+  assert.doesNotMatch(refreshAllBlock, /refreshCredentialUnderLock/)
+})
+
+test('CodeArts refreshAll + concurrent account.refresh(force, failedAccessKeyId) never double-consumes a single-use refresh_token', async () => {
+  // 真实复现 02:06:29 事故：refreshAll 正在换票且 save() 有异步落盘延迟时，
+  // credits.balances 并发触发 account.refresh(force=true, failedAccessKeyId=oldAk)。
+  // 修复后两者必须串行且第二次跳过换票，华为 STS 仅收到 1 次换票请求，绝不触发 STS5.1806。
+  const packSrc = readFileSync(new URL('../vendor/channel-pack/pack.js', import.meta.url), 'utf8')
+  const lockStart = packSrc.indexOf('function codeartsRefreshLockDir()')
+  const lockEnd = packSrc.indexOf('var CodeArtsAuth = class extends Service')
+  assert.ok(lockStart > 0 && lockEnd > lockStart)
+
+  const tempDir = mkdtempSync(path.join(tmpdir(), 'tmf-ca-lock-'))
+  const prevStateDir = process.env.DSH_CHANNEL_PACK_STATE_DIR
+  process.env.DSH_CHANNEL_PACK_STATE_DIR = tempDir
+  try {
+    const fsMod = await import('node:fs')
+    const osMod = await import('node:os')
+    const pathMod = await import('node:path')
+    const buildLock = new Function(
+      'mkdirSync', 'readFileSync', 'writeFileSync', 'statSyncChannelPack', 'unlinkSyncChannelPack', 'homedir', 'join',
+      `${packSrc.slice(lockStart, lockEnd)}\nreturn { withCodeArtsCrossProcessLock, codeartsRefreshLockDir };`,
+    )
+    const { withCodeArtsCrossProcessLock } = buildLock(
+      fsMod.mkdirSync, fsMod.readFileSync, fsMod.writeFileSync, fsMod.statSync, fsMod.unlinkSync, osMod.homedir, pathMod.join,
+    )
+
+    // 模拟单次消费 refresh_token 的华为 STS + 带 40ms 异步落盘延迟的凭据库
+    const usedTokens = new Set()
+    let stored = {
+      access_key_id: 'AK_OLD',
+      refresh_token: 'RT_1',
+      expires_at: new Date(Date.now() - 60_000).toISOString(),
+    }
+    let stsCalls = 0
+    const exchangeSingleUse = async (cred) => {
+      stsCalls += 1
+      await new Promise((r) => setTimeout(r, 25))
+      if (usedTokens.has(cred.refresh_token)) {
+        throw new Error('STS5.1806: the refresh token has been used')
+      }
+      usedTokens.add(cred.refresh_token)
+      return {
+        access_key_id: `AK_NEW_${stsCalls}`,
+        refresh_token: `RT_${stsCalls + 1}`,
+        expires_at: new Date(Date.now() + 2 * 3600_000).toISOString(),
+      }
+    }
+    const saveSlow = async (next) => {
+      await new Promise((r) => setTimeout(r, 40))
+      stored = next
+    }
+
+    // 模拟两个跨进程/并发调用同时刷新同一 ref：
+    // 1) refreshAll 在锁内完成 exchange + saveSlow；
+    // 2) account.refresh(force=true, failedAccessKeyId='AK_OLD') 并发进入。
+    const runRefreshAll = () => withCodeArtsCrossProcessLock('CODEARTS_ACCOUNT_TEST', async () => {
+      const cur = stored
+      const next = await exchangeSingleUse(cur)
+      await saveSlow(next)
+      return next
+    })
+    const runAccountRefresh = () => withCodeArtsCrossProcessLock('CODEARTS_ACCOUNT_TEST', async () => {
+      const cur = stored
+      const rotatedByOther = cur.access_key_id !== 'AK_OLD'
+      if (rotatedByOther && Date.parse(cur.expires_at) - Date.now() > 3600_000) {
+        return cur
+      }
+      const next = await exchangeSingleUse(cur)
+      await saveSlow(next)
+      return next
+    })
+
+    const [r1, r2] = await Promise.all([runRefreshAll(), runAccountRefresh()])
+    assert.equal(stsCalls, 1, '并发刷新同一账号时华为 STS 只应被调用一次')
+    assert.equal(r1.access_key_id, 'AK_NEW_1')
+    assert.equal(r2.access_key_id, 'AK_NEW_1')
+    assert.equal(stored.refresh_token, 'RT_2')
+  } finally {
+    if (prevStateDir === undefined) delete process.env.DSH_CHANNEL_PACK_STATE_DIR
+    else process.env.DSH_CHANNEL_PACK_STATE_DIR = prevStateDir
+    rmSync(tempDir, { recursive: true, force: true })
+  }
+})
+
+test('openRaccoonClaim uses persistent per-account profile, proxy bypass, office_identity cookie, and non-CDP visible browser', () => {
+  const bridgeSrc = readFileSync(new URL('../scripts/pack_bridge.mjs', import.meta.url), 'utf8')
+  assert.doesNotMatch(bridgeSrc, /mkdtempSync\([^)]*tmf-raccoon-/)
+  assert.match(bridgeSrc, /raccoon-profiles/)
+  assert.match(bridgeSrc, /RACCOON_PROXY_BYPASS = ['"][^'"]*xiaohuanxiong\.com[^'"]*alicdn\.com[^'"]*aliyuncs\.com/)
+  assert.match(bridgeSrc, /\['office_identity', officeIdentity\]/)
+  assert.match(bridgeSrc, /expires,\s*\}\)/)
+  const visibleBlock = bridgeSrc.slice(bridgeSrc.indexOf('const visible = spawn(browser,'))
+  assert.ok(visibleBlock.includes('--proxy-bypass-list='))
+  assert.ok(!visibleBlock.slice(0, 400).includes('--remote-debugging-port'))
 })

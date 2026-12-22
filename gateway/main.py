@@ -29,8 +29,9 @@ from demo_upstream import transport_for
 from plugin_gateway import PluginGateway, PluginGatewayError
 from upstream_client import DONE, PreparedStream, UpstreamClient, encode_event
 from tencent_guard import scrub_messages
-from web_api import (CHANNELS, LOCAL_CHANNELS, WebManager, authorized as web_authorized,
-                     available_models, failure as web_failure, router as web_router)
+from web_api import (CHANNELS, LOCAL_CHANNELS, SessionCookieRenewalMiddleware, WebManager,
+                     authorized as web_authorized, available_models, failure as web_failure,
+                     router as web_router)
 from antigravity_auth import OAuthCallbackRedaction
 from request_limits import RequestLimitsMiddleware
 from protection import ProtectionBlocked, ProtectionMiddleware, SSEProtectionObserver, observe_error_value
@@ -462,6 +463,7 @@ if os.environ.get("GATEWAY_LOG_REQUESTS") == "1":
     # 形状日志走独立 logger，必须挂到桌面日志文件，否则 pythonw 下无处可去。
     logging.getLogger("gateway.shape").setLevel(logging.INFO)
 
+app.add_middleware(SessionCookieRenewalMiddleware)
 app.add_middleware(OAuthCallbackRedaction)
 app.add_middleware(ProtectionMiddleware)
 # 放在最后注册 = 最外层：鉴权与体积上限必须早于任何读取 body 的中间件。

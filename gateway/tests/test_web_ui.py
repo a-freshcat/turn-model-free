@@ -180,6 +180,44 @@ class WebUITests(unittest.IsolatedAsyncioTestCase):
         response = await self.client.post("/ui/session", json={"bootstrap": "nonce-test-only"}, headers=headers)
         self.assertEqual(response.status_code, 401)
 
+    async def test_ui_session_slides_after_background_idle_and_evicts_oldest_at_cap(self):
+        import web_api
+
+        self.assertGreaterEqual(web_api.TTL, 30 * 24 * 3600)
+        clock = [1000.0]
+        with patch("web_api.time.monotonic", side_effect=lambda: clock[0]):
+            await self.login()
+            self.assertEqual(len(self.web.sessions), 1)
+            session_id, initial_expiry = next(iter(self.web.sessions.items()))
+            self.assertEqual(initial_expiry, 1000.0 + web_api.TTL)
+
+            # 挂后台 12 小时（远超原 8 小时硬过期）回到前台，会话必须依然有效并顺带滑动续期。
+            clock[0] += 12 * 3600
+            response = await self.client.get("/ui/state")
+            self.assertEqual(response.status_code, 200)
+            self.assertGreater(self.web.sessions[session_id], initial_expiry)
+            set_cookie = response.headers.get("set-cookie", "")
+            self.assertIn(f"{web_api.COOKIE}={session_id}", set_cookie)
+            self.assertIn("HttpOnly", set_cookie)
+            self.assertIn("SameSite=strict", set_cookie)
+
+            # 刚续期后的下一次轮询不重复下发 Set-Cookie。
+            clock[0] += 15.0
+            response = await self.client.get("/ui/state")
+            self.assertEqual(response.status_code, 200)
+            self.assertNotIn("set-cookie", response.headers)
+
+            # 达到会话上限时淘汰最早过期的一条，不返回 429 锁死重连。
+            for i in range(web_api.MAX_SESSIONS):
+                clock[0] += 1.0
+                self.web.sessions[f"extra-{i}"] = clock[0] + i + 10
+            login_res = await self.client.post(
+                "/ui/session", json={"key": "ui-test-key"}, headers={"Origin": "http://gateway"},
+            )
+            self.assertEqual(login_res.status_code, 200)
+            self.assertLessEqual(len(self.web.sessions), web_api.MAX_SESSIONS)
+            self.assertNotIn("extra-0", self.web.sessions)
+
     async def test_account_toggle_and_model_switch_change_live_pool_and_disk(self):
         await self.login()
         response = await self.rpc("account.update", {"accountId": "primary", "patch": {"enabled": False}})

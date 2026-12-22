@@ -44119,6 +44119,75 @@ function parseCredential(value) {
     return void 0;
   }
 }
+function codeartsRefreshLockDir() {
+  const base = process.env.DSH_CHANNEL_PACK_STATE_DIR?.trim()
+    || process.env.DSH_HOME?.trim()
+    || join(homedir(), ".dsh");
+  return join(base, "channel-pack", ".locks");
+}
+function isCodeArtsLockStale(lockPath, staleMs = 6e4) {
+  try {
+    const st = statSyncChannelPack(lockPath);
+    if (Date.now() - st.mtimeMs > staleMs) return true;
+    const raw = JSON.parse(readFileSync(lockPath, "utf8"));
+    const pid = Number(raw?.pid);
+    if (Number.isInteger(pid) && pid > 0 && pid !== process.pid) {
+      try {
+        process.kill(pid, 0);
+      } catch (err) {
+        if (err && err.code === "ESRCH") return true;
+      }
+    }
+  } catch (err) {
+    if (err && err.code === "ENOENT") return true;
+  }
+  return false;
+}
+async function withCodeArtsCrossProcessLock(refName, fn, waitMs = 2e4) {
+  const safeRef = String(refName || "default").replace(/[^A-Za-z0-9._-]/g, "_");
+  const dir = codeartsRefreshLockDir();
+  const lockPath = join(dir, `codearts-refresh-${safeRef}.lock`);
+  const token = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+  let acquired = false;
+  try {
+    mkdirSync(dir, { recursive: true });
+    const deadline = Date.now() + waitMs;
+    while (!acquired) {
+      try {
+        writeFileSync(lockPath, JSON.stringify({ pid: process.pid, token, at: Date.now() }), { flag: "wx", encoding: "utf8" });
+        acquired = true;
+        break;
+      } catch (err) {
+        if (!err || err.code !== "EEXIST") break;
+        if (isCodeArtsLockStale(lockPath)) {
+          try {
+            unlinkSyncChannelPack(lockPath);
+          } catch {
+          }
+          continue;
+        }
+        if (Date.now() >= deadline) break;
+        await new Promise((r) => setTimeout(r, 50));
+      }
+    }
+  } catch {
+  }
+  try {
+    return await fn();
+  } finally {
+    if (acquired) {
+      try {
+        const raw = JSON.parse(readFileSync(lockPath, "utf8"));
+        if (raw?.token === token) unlinkSyncChannelPack(lockPath);
+      } catch {
+        try {
+          unlinkSyncChannelPack(lockPath);
+        } catch {
+        }
+      }
+    }
+  }
+}
 var CodeArtsAuth = class extends Service {
   /** 登录会话是否仍处于活跃状态；stop() 置 false，防止在途刷新回写已登出凭据。 */
   active = true;
@@ -44267,16 +44336,47 @@ var CodeArtsAuth = class extends Service {
    * @param pool 账号池；提供时把新 `expiresAt` / `refreshable` 写回。
    * @param accountId 账号 id，调用方已知时显式传入（反查会跳过已停用账号）。
    */
+  async recoverRotatedCredentialFromDisk(refName, failedCredential, pool, accountId, current) {
+    for (const delayMs of [0, 250, 600]) {
+      if (delayMs > 0) await new Promise((r) => setTimeout(r, delayMs));
+      await this.ctx.credentials.syncFromDisk?.(true);
+      const latest = await this.readCredential(refName).catch(() => void 0);
+      if (latest !== void 0 && isCodeArtsRefreshable(latest) && latest.refresh_token !== failedCredential.refresh_token) {
+        this.ctx.logger?.info?.(
+          `[codearts] \u8D26\u53F7 ${accountId ?? refName} \u7EED\u671F\u88AB\u62D2\u4F46\u78C1\u76D8\u51ED\u636E\u5DF2\u88AB\u4ED6\u5904\u66F4\u65B0\uFF0C\u6539\u7528\u6700\u65B0\u51ED\u636E`
+        );
+        await syncAccountExpiry({
+          pool,
+          provider: "codearts",
+          credential: latest,
+          accessors: CODEARTS_EXPIRY_ACCESSORS,
+          accountId,
+          current,
+          tag: "[codearts]",
+          warn: (message2) => this.ctx.logger?.warn?.(message2)
+        });
+        return latest;
+      }
+    }
+    return void 0;
+  }
   async refreshAccountCredential(refName, pool, accountId, options = {}) {
     const force = options?.force === true;
     const failedCredential = options?.failedCredential;
-    return await this.queueFor(refName).run(async () => {
+    const failedAccessKeyId = typeof options?.failedAccessKeyId === "string" && options.failedAccessKeyId.length > 0
+      ? options.failedAccessKeyId
+      : failedCredential?.access_key_id;
+    return await this.queueFor(refName).run(() => withCodeArtsCrossProcessLock(refName, async () => {
       const ref = credentialRef2(refName);
-      await this.ctx.credentials.syncFromDisk?.(false);
+      await this.ctx.credentials.syncFromDisk?.(true);
       const credential = await this.readCredential(refName);
       if (credential === void 0) throw new Error("\u51ED\u636E\u672A\u914D\u7F6E");
       if (!isCodeArtsRefreshable(credential)) throw new Error("\u65E0 refresh_token\uFF0C\u8BF7\u91CD\u65B0\u767B\u5F55");
-      if (failedCredential !== void 0 && !this.sameCredential(credential, failedCredential) && !shouldRefreshNow(CODEARTS_EXPIRY_ACCESSORS.expiresAtOf(credential))) {
+      const rotatedByOther = (
+        (failedCredential !== void 0 && !this.sameCredential(credential, failedCredential))
+        || (failedAccessKeyId !== void 0 && credential.access_key_id !== failedAccessKeyId)
+      );
+      if (rotatedByOther && !shouldRefreshNow(CODEARTS_EXPIRY_ACCESSORS.expiresAtOf(credential))) {
         await syncAccountExpiry({
           pool,
           provider: "codearts",
@@ -44305,23 +44405,8 @@ var CodeArtsAuth = class extends Service {
         refreshed = await this.refreshCredential(credential);
       } catch (error) {
         if (error instanceof RefreshTokenExpiredError) {
-          await this.ctx.credentials.syncFromDisk?.(true);
-          const latest = await this.readCredential(refName).catch(() => void 0);
-          if (latest !== void 0 && isCodeArtsRefreshable(latest) && latest.refresh_token !== credential.refresh_token) {
-            this.ctx.logger?.info?.(
-              `[codearts] \u8D26\u53F7 ${accountId ?? refName} \u7EED\u671F\u88AB\u62D2\u4F46\u78C1\u76D8\u51ED\u636E\u5DF2\u88AB\u4ED6\u5904\u66F4\u65B0\uFF0C\u6539\u7528\u6700\u65B0\u51ED\u636E`
-            );
-            await syncAccountExpiry({
-              pool,
-              provider: "codearts",
-              credential: latest,
-              accessors: CODEARTS_EXPIRY_ACCESSORS,
-              accountId,
-              tag: "[codearts]",
-              warn: (message2) => this.ctx.logger?.warn?.(message2)
-            });
-            return latest;
-          }
+          const recovered = await this.recoverRotatedCredentialFromDisk(refName, credential, pool, accountId);
+          if (recovered !== void 0) return recovered;
         }
         throw error;
       }
@@ -44336,7 +44421,7 @@ var CodeArtsAuth = class extends Service {
         warn: (message2) => this.ctx.logger?.warn?.(message2)
       });
       return refreshed;
-    });
+    }));
   }
   /**
    * 加锁续期：拿到锁后**重读凭据**，只在他处还没续过的时候真的发请求。
@@ -44418,55 +44503,48 @@ var CodeArtsAuth = class extends Service {
       const ref = credentialRef2(entry.credentialRef);
       let credential;
       try {
-        const resolved = await this.ctx.credentials.resolve(ref);
-        if (!resolved) {
-          if (entry.refreshable) await pool.updateAccount(entry.id, { refreshable: false });
-          continue;
-        }
-        credential = parseCredential(resolved.value);
-        if (credential === void 0 || !isCodeArtsRefreshable(credential)) {
-          if (entry.refreshable) await pool.updateAccount(entry.id, { refreshable: false });
-          continue;
-        }
-        if (!entry.refreshable) {
-          this.ctx.logger?.info?.(
-            `[codearts] \u8D26\u53F7 ${entry.id} \u7684\u51ED\u636E\u5177\u5907\u7EED\u671F\u6750\u6599\uFF0C\u672C\u8F6E\u6062\u590D\u81EA\u52A8\u7EED\u671F\uFF08\u6B64\u524D\u7684\u6807\u8BB0\u4E0E\u51ED\u636E\u4E0D\u7B26\uFF09`
-          );
-        }
-        await refreshAccountWithReconcile({
-          pool,
-          provider: "codearts",
-          tag: "[codearts]",
-          accountId: entry.id,
-          credential,
-          accessors: CODEARTS_EXPIRY_ACCESSORS,
-          current: entry,
-          refresh: (c) => this.refreshCredentialUnderLock(entry.credentialRef, c),
-          save: (c) => this.ctx.credentials.set(ref, JSON.stringify(c)),
-          warn: (message2) => this.ctx.logger?.warn?.(message2),
-          info: (message2) => this.ctx.logger?.info?.(message2)
-        });
+        // 整个「同步磁盘 → 读凭据 → 调华为换票 → 落盘保存 → 回写有效期」必须全部包在
+        // 同一个进程内队列 + 跨进程文件锁内：原实现把 save() 留在锁外，导致启动首轮
+        // refreshAll 刚换完一次性 refresh_token 还没写回磁盘时，并发的 credits.balances
+        // / account.refresh 抢先读到旧 refresh_token，直接撞出假阳性 STS5.1806。
+        await this.queueFor(entry.credentialRef).run(() => withCodeArtsCrossProcessLock(entry.credentialRef, async () => {
+          await this.ctx.credentials.syncFromDisk?.(true);
+          const resolved = await this.ctx.credentials.resolve(ref);
+          if (!resolved) {
+            if (entry.refreshable) await pool.updateAccount(entry.id, { refreshable: false });
+            return;
+          }
+          credential = parseCredential(resolved.value);
+          if (credential === void 0 || !isCodeArtsRefreshable(credential)) {
+            if (entry.refreshable) await pool.updateAccount(entry.id, { refreshable: false });
+            return;
+          }
+          if (!entry.refreshable) {
+            this.ctx.logger?.info?.(
+              `[codearts] \u8D26\u53F7 ${entry.id} \u7684\u51ED\u636E\u5177\u5907\u7EED\u671F\u6750\u6599\uFF0C\u672C\u8F6E\u6062\u590D\u81EA\u52A8\u7EED\u671F\uFF08\u6B64\u524D\u7684\u6807\u8BB0\u4E0E\u51ED\u636E\u4E0D\u7B26\uFF09`
+            );
+          }
+          await refreshAccountWithReconcile({
+            pool,
+            provider: "codearts",
+            tag: "[codearts]",
+            accountId: entry.id,
+            credential,
+            accessors: CODEARTS_EXPIRY_ACCESSORS,
+            current: entry,
+            refresh: (c) => this.refreshCredential(c),
+            save: (c) => this.ctx.credentials.set(ref, JSON.stringify(c)),
+            warn: (message2) => this.ctx.logger?.warn?.(message2),
+            info: (message2) => this.ctx.logger?.info?.(message2)
+          });
+        }));
       } catch (error) {
         if (error instanceof RefreshTokenExpiredError) {
           const detail = error instanceof Error ? error.message : String(error);
-          await this.ctx.credentials.syncFromDisk?.(true);
-          const latest = await this.readCredential(entry.credentialRef).catch(() => void 0);
-          if (latest !== void 0 && isCodeArtsRefreshable(latest) && credential !== void 0 && latest.refresh_token !== credential.refresh_token) {
-            this.ctx.logger?.info?.(
-              `[codearts] \u8D26\u53F7 ${entry.id} \u7EED\u671F\u88AB\u62D2\u4F46\u51ED\u636E\u5DF2\u88AB\u4ED6\u5904\u66F4\u65B0\uFF08\u5E76\u53D1\u91CD\u653E\uFF09\uFF0C\u6309\u6700\u65B0\u51ED\u636E\u5BF9\u8D26\uFF0C\u4E0D\u6807\u8BB0\u4E3A\u4E0D\u53EF\u7EED\u671F`
-            );
-            await syncAccountExpiry({
-              pool,
-              provider: "codearts",
-              credential: latest,
-              accessors: CODEARTS_EXPIRY_ACCESSORS,
-              accountId: entry.id,
-              current: entry,
-              tag: "[codearts]",
-              warn: (message2) => this.ctx.logger?.warn?.(message2)
-            });
-            continue;
-          }
+          const recovered = credential !== void 0
+            ? await this.recoverRotatedCredentialFromDisk(entry.credentialRef, credential, pool, entry.id, entry)
+            : void 0;
+          if (recovered !== void 0) continue;
           if (entry.refreshable) {
             try {
               await pool.updateAccount(entry.id, { refreshable: false });
@@ -62136,7 +62214,10 @@ function registerChannelPackEndpoints(ctx, pool, codearts, buddy, workbuddy, lob
           switch (entry.provider) {
             case "codearts":
               await codearts.refreshAccountCredential(entry.credentialRef, pool, entry.id, {
-                force: req.force === true
+                force: req.force === true,
+                ...(typeof req.failedAccessKeyId === "string" && req.failedAccessKeyId.length > 0
+                  ? { failedAccessKeyId: req.failedAccessKeyId }
+                  : {})
               });
               break;
             case "buddy":
