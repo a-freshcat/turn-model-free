@@ -8,6 +8,7 @@ When the native window is closed, the application and backend terminate cleanly.
 """
 
 import argparse
+from collections import deque
 import logging
 import os
 import sys
@@ -25,14 +26,22 @@ if (ROOT / ".vendor" / "fastapi").is_dir():
 import uvicorn
 import webview
 
+from config import ConfigError, load_settings
 from launch_web import (
     DEFAULT_PORT,
     _check_health,
     _load_or_create_api_key,
     _port_available,
     _try_takeover_previous_gateway,
-    ensure_channel_body_limit_patch,
     port_in_use_message,
+)
+from startup_guard import (
+    EXIT_CONFIG_ERROR,
+    EXIT_ERROR,
+    EXIT_OK,
+    StartupStatus,
+    safe_shutdown_thread,
+    wait_for_gateway_ready,
 )
 
 
@@ -75,10 +84,32 @@ def launcher_logger():
     return _LAUNCHER
 
 
+class _TailLogHandler(logging.Handler):
+    """在内存中保留有界日志尾部，无控制台（pythonw）启动失败时也能还原真实 stderr。"""
+
+    def __init__(self, max_lines: int = 80):
+        super().__init__()
+        self._lines: deque[str] = deque(maxlen=max_lines)
+
+    def emit(self, record):
+        try:
+            self._lines.append(self.format(record))
+        except Exception:  # noqa: BLE001
+            pass
+
+    @property
+    def text(self) -> str:
+        return "\n".join(self._lines)
+
+
 class ServerThread(threading.Thread):
     def __init__(self, port: int):
         super().__init__(daemon=True)
         self.port = port
+        self.error: BaseException | None = None
+        self.exit_code: int | None = None
+        self._tail = _TailLogHandler(max_lines=80)
+        self._tail.setFormatter(DiagnosticFormatter('%(asctime)s %(levelname)s %(name)s %(message)s'))
         config = uvicorn.Config(
             "main:app",
             host="127.0.0.1",
@@ -89,21 +120,39 @@ class ServerThread(threading.Thread):
         )
         self.server = uvicorn.Server(config)
 
+    @property
+    def stderr_text(self) -> str:
+        return self._tail.text
+
+    def _run_server(self) -> None:
+        try:
+            self.server.run()
+        except SystemExit as exc:
+            code = exc.code if isinstance(exc.code, int) else EXIT_ERROR
+            self.exit_code = code
+            if code != 0:
+                self.error = RuntimeError(f"Uvicorn exited with code {code}")
+        except BaseException as exc:  # noqa: BLE001 - 保留原始启动异常供主线程诊断
+            self.error = exc
+            self.exit_code = EXIT_CONFIG_ERROR if isinstance(exc, ConfigError) else EXIT_ERROR
+
     def run(self):
         # The desktop launcher may have no attached console.
         log_path = ROOT / '.gateway-desktop.log'
+        loggers = [logging.getLogger(name)
+                   for name in ('antigravity_driver', 'chatgpt_auth', 'chatgpt_driver', 'uvicorn.error', LAUNCHER_LOGGER)]
+        file_handler = None
         try:
-            handler = RotatingFileHandler(log_path, maxBytes=512_000,
-                                          backupCount=2, encoding='utf-8')
+            file_handler = RotatingFileHandler(log_path, maxBytes=512_000,
+                                               backupCount=2, encoding='utf-8')
+            file_handler.setFormatter(DiagnosticFormatter('%(asctime)s %(levelname)s %(name)s %(message)s'))
         except OSError:
             self._notice(f'诊断日志无法写入（{log_path}），本次启动不记录日志', level=logging.WARNING)
-            self.server.run()
-            return
-        handler.setFormatter(DiagnosticFormatter('%(asctime)s %(levelname)s %(name)s %(message)s'))
-        loggers = [logging.getLogger(name)
-                   for name in ('antigravity_driver', 'uvicorn.error', LAUNCHER_LOGGER)]
+
+        handlers = [self._tail] + ([file_handler] if file_handler is not None else [])
         for logger in loggers:
-            logger.addHandler(handler)
+            for handler in handlers:
+                logger.addHandler(handler)
         try:
             # 状态提示，不是故障。
             #
@@ -113,13 +162,16 @@ class ServerThread(threading.Thread):
             #
             # 也不打 "WARNING:" 前缀：这条曾经用 warning 级别借道显示，结果
             # 用户看到 "WARNING:" 以为启动失败了。
-            self._notice(f'诊断日志已启用 · 端口 {self.port} · 写入 {log_path}')
+            if file_handler is not None:
+                self._notice(f'诊断日志已启用 · 端口 {self.port} · 写入 {log_path}')
             self._notice(f'打开 http://127.0.0.1:{self.port}/ 即可使用')
-            self.server.run()
+            self._run_server()
         finally:
             for logger in loggers:
-                logger.removeHandler(handler)
-            handler.close()
+                for handler in handlers:
+                    logger.removeHandler(handler)
+            if file_handler is not None:
+                file_handler.close()
 
     @staticmethod
     def _notice(message, level=logging.INFO):
@@ -179,9 +231,15 @@ def main():
     account_path = real_path if args.real or real_path.is_file() else ROOT / "accounts.demo.json"
     if not account_path.is_file():
         print("Accounts file is missing. See accounts.example.json.", file=sys.stderr)
-        return 1
+        return EXIT_CONFIG_ERROR
 
     os.environ["GATEWAY_ACCOUNTS"] = str(account_path.resolve())
+    try:
+        load_settings()
+    except ConfigError as exc:
+        print(str(exc), file=sys.stderr)
+        return EXIT_CONFIG_ERROR
+
     import secrets
     bootstrap = secrets.token_urlsafe(32)
     os.environ["GATEWAY_UI_BOOTSTRAP"] = bootstrap
@@ -197,24 +255,29 @@ def main():
     #
     # 无控制台时（pythonw）print 会静默失败，不影响启动：桌面窗口里同样能看到
     # 并复制这两个值。
-    # 把内层渠道网关的 16 MiB 请求体上限对齐到 32 MiB（幂等，失败不阻断启动）。
-    ensure_channel_body_limit_patch()
     _print_startup_banner(args.port, os.environ["GATEWAY_API_KEY"])
 
     # 端口自愈检测
     if not _port_available(args.port):
         if not _try_takeover_previous_gateway(args.port):
             print(port_in_use_message(args.port), file=sys.stderr)
-            return 1
+            return EXIT_ERROR
 
     server_thread = ServerThread(args.port)
     server_thread.start()
 
     base_url = f"http://127.0.0.1:{args.port}"
-    for _ in range(100):
-        if _check_health(base_url):
-            break
-        time.sleep(0.1)
+    startup = wait_for_gateway_ready(
+        base_url,
+        check_health=_check_health,
+        timeout=10.0,
+        poll_interval=0.1,
+        server_thread=server_thread,
+    )
+    if startup.status != StartupStatus.READY:
+        ServerThread._notice(startup.format_diagnostics(), level=logging.ERROR)
+        safe_shutdown_thread(server_thread, timeout=5.0)
+        return EXIT_CONFIG_ERROR if startup.is_permanent_config_error else EXIT_ERROR
 
     app_url = f"{base_url}/?desktop=1#bootstrap={bootstrap}"
 
@@ -238,9 +301,12 @@ def main():
     window.events.closed += on_closed
 
     # 启动 GUI 消息循环（阻塞至窗口关闭）
-    webview.start(debug=False)
-    server_thread.stop()
-    return 0
+    try:
+        webview.start(debug=False)
+    finally:
+        # 必须等待服务线程优雅退出，确保 FastAPI lifespan 的桥接与连接池清理执行完毕。
+        safe_shutdown_thread(server_thread, timeout=5.0)
+    return EXIT_OK
 
 
 if __name__ == "__main__":

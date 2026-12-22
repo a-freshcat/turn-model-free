@@ -4,6 +4,9 @@ TRANSIENT_FAILURES = frozenset({
     'upstream_transport', 'upstream_stream_transport',
     'antigravity_transport', 'antigravity_stream_transport', 'antigravity_auth_transport',
     'gemini_transport',
+    'chatgpt_transport', 'chatgpt_stream_transport', 'chatgpt_ws_transport',
+    'chatgpt_ws_unavailable', 'chatgpt_ws_incomplete', 'chatgpt_ws_no_output',
+    'chatgpt_incomplete_stream', 'chatgpt_no_output', 'chatgpt_http_429',
     # 官方 Gemini API Key 的 429 是**每分钟令牌桶**，不是一个账号坏了。给 20 秒
     # 起步的短退避（`network_cooldown_seconds` 起的指数），号池会立刻换下一把
     # 钥匙；用 600 秒整轮冷却等于把一把好钥匙锁十分钟。
@@ -44,7 +47,7 @@ def is_transient_failure(reason: str) -> bool:
     """
     if reason in TRANSIENT_FAILURES:
         return True
-    for prefix in ('antigravity_', 'gemini_'):
+    for prefix in ('antigravity_', 'gemini_', 'chatgpt_'):
         if reason.startswith(prefix + 'http_'):
             return reason.removeprefix(prefix) in TRANSIENT_FAILURES
     return False

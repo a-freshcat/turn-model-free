@@ -1,9 +1,10 @@
-// Node 登录桥：把随包分发的 channel-pack 暴露成 stdio JSON-RPC。
+// Node 登录桥：把 dsh-our-free-model 的 channel-pack 暴露成 stdio JSON-RPC。
 //
-// 为什么是子进程：
-//   各渠道的登录、账号、积分与签到逻辑由 gateway/vendor/channel-pack/pack.js 统一实现
-//   （厂商端点、PKCE、DPoP、二维码页、轮询节奏都在里面）。Python 侧只做**转发**：
-//   发 JSON，桥接进程调 pack.js 自己的 RPC，原样返回。
+// 为什么是子进程而不是重写：
+//   12 家渠道的登录是 pack.js 里约 2000 行实测可用的实现（厂商端点、PKCE、
+//   DPoP、二维码页、轮询节奏都在里面）。用 Python 重写等于把这份代码抄一遍，
+//   并且从此要跟着厂商改两次。这里只做**转发**：Python 侧发 JSON，桥接进程
+//   调 pack.js 自己的 RPC，原样返回。
 //
 // 协议（行分隔 JSON，双向）：
 //   请求  {"id":"1","method":"account.create","payload":{"provider":"buddy"}}
@@ -11,29 +12,33 @@
 //         {"id":"1","ok":false,"error":{"message":"..."}}
 //   就绪  {"ready":true,"channels":[...],"pack":{...}}
 //
-// pack.js 随网关包分发（gateway/vendor/channel-pack/），也可用 DSH_PACK_HOME 指定。本进程只读它，不改任何文件；
+// pack.js 装在用户目录下，是已安装插件的产物。本进程只读它，不改任何文件；
 // 裸包名 @deepseek-ai/* 通过 pack_loader.mjs 的解析钩子指向 DSH app 自带实现。
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import { existsSync, readFileSync } from 'node:fs'
+import {
+  mkdtempSync, existsSync, readFileSync, writeFileSync, renameSync, mkdirSync,
+} from 'node:fs'
 import { createRequire } from 'node:module'
-import { homedir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import net from 'node:net'
 import path from 'node:path'
 import readline from 'node:readline'
 import { spawn } from 'node:child_process'
 import { dshRequire, findDshModules } from './dsh_modules.mjs'
+import { wrapFreshCredentials } from './credential_sync.mjs'
 
-// 默认使用随包分发的运行时；若外部安装了旧版插件，可用 DSH_PACK_HOME 覆盖。不写死任何人的绝对路径。
-const BRIDGE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
-const BUNDLED_PACK = path.join(BRIDGE_ROOT, 'vendor', 'channel-pack', 'pack.js')
+// 插件装在用户目录下。默认路径由 DSH_HOME 推出，不写死任何人的绝对路径。
 const DEFAULT_PACK_HOME = path.join(
   homedir(), '.dsh', 'profiles', 'desktop', 'node_modules', 'dsh-our-free-model')
-// 默认使用随包分发的渠道运行时；显式设置 DSH_PACK_HOME 时以外部路径为准。
-const DSH_HOME = process.env.DSH_PACK_HOME || (existsSync(BUNDLED_PACK) ? BRIDGE_ROOT : DEFAULT_PACK_HOME)
+const DSH_HOME = process.env.DSH_PACK_HOME || DEFAULT_PACK_HOME
 const PACK = path.join(DSH_HOME, 'vendor', 'channel-pack', 'pack.js')
 
-// 宿主 node_modules 的探测逻辑与 loader 共用同一份实现。
+// 宿主 node_modules 的探测逻辑与 loader 共用同一份实现；命中后写回环境变量，
+// 避免拉起备用网关子进程（pack_gateway.mjs）及其 ESM loader 再次全量扫描注册表。
 const DSH_MODULES = findDshModules()
+if (DSH_MODULES && !process.env.DSH_NODE_MODULES) {
+  process.env.DSH_NODE_MODULES = DSH_MODULES
+}
 const CALL_TIMEOUT_MS = Number(process.env.PACK_BRIDGE_TIMEOUT_MS || 120000)
 
 const CHANNELS = ['codearts', 'buddy', 'workbuddy', 'lobsterai', 'qoder', 'qodercn',
@@ -49,12 +54,17 @@ const { Context } = req('@deepseek-ai/cordis')
 
 // pack.js 的每个驱动 extends Service，构造器会调 ctx.reflect.provide，
 // 所以 ctx 必须是真正的 cordis Context，不能是普通对象。
+const MAX_LOGS = 200
 const logs = []
+function pushLog(level, ...args) {
+  if (logs.length >= MAX_LOGS) logs.shift()
+  logs.push([level, ...args])
+}
 const ctx = new Context()
 ctx.logger = Object.assign(ctx.logger ?? {}, {
-  info: (...a) => logs.push(['info', ...a]),
-  warn: (...a) => logs.push(['warn', ...a]),
-  error: (...a) => logs.push(['error', ...a]),
+  info: (...a) => pushLog('info', ...a),
+  warn: (...a) => pushLog('warn', ...a),
+  error: (...a) => pushLog('error', ...a),
   debug: () => {},
 })
 
@@ -77,6 +87,96 @@ ctx.logger = Object.assign(ctx.logger ?? {}, {
 // 交给主 ctx，两边各自成立，不需要谁迁就谁的解析规则。
 const CREDENTIALS_FILE = process.env.DSH_CREDENTIALS_PATH
   || path.join(homedir(), '.dsh', '.credentials.yaml')
+// Some installations retain the DSH credentials file but omit the optional
+// dsh-credentials-local package.  Keep the real persistent store usable in
+// that case instead of falling back to an empty in-memory Map.  The channel
+// pack stores credential values as one-line YAML scalars under `refs`.
+function yamlScalar(value) {
+  const text = String(value ?? '').trim()
+  if (text.startsWith("'") && text.endsWith("'")) {
+    return text.slice(1, -1).replace(/''/g, "'")
+  }
+  if (text.startsWith('"') && text.endsWith('"')) {
+    try { return JSON.parse(text) } catch { return text.slice(1, -1) }
+  }
+  return text
+}
+function yamlQuote(value) {
+  return `'${String(value ?? '').replace(/'/g, "''")}'`
+}
+function readYamlRefs() {
+  const raw = readFileSync(CREDENTIALS_FILE, 'utf8')
+  const refs = new Map()
+  let inRefs = false
+  const lines = raw.split(/\r?\n/)
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index]
+    if (/^refs:\s*$/.test(line)) { inRefs = true; continue }
+    if (inRefs && /^\S/.test(line)) break
+    if (!inRefs) continue
+    const match = line.match(/^\s{2}([A-Za-z0-9_]+):\s*(.*)$/)
+    if (!match) continue
+    // YAML single-quoted scalars may wrap onto indented continuation lines.
+    // The credentials store uses this for long JSON tokens. Fold those lines
+    // back to spaces before stripping the YAML quotes so JSON.parse receives
+    // the same value as dsh-credentials-local would return.
+    const parts = [match[2]]
+    while (index + 1 < lines.length) {
+      const next = lines[index + 1]
+      if (/^\s{2}[A-Za-z0-9_]+:\s*/.test(next) || /^\S/.test(next)) break
+      index += 1
+      if (next.trim()) parts.push(next.trim())
+    }
+    refs.set(match[1], yamlScalar(parts.join(' ')))
+  }
+  return { raw, refs }
+}
+function writeYamlRefs(refs, original) {
+  const lines = original.split(/\r?\n/)
+  const start = lines.findIndex(line => /^refs:\s*$/.test(line))
+  const block = ['refs:', ...[...refs.entries()].map(([key, value]) => `  ${key}: ${yamlQuote(value)}`)]
+  if (start < 0) {
+    const output = `${original.replace(/\s*$/, '')}\n${block.join('\n')}\n`
+    writeFileSync(CREDENTIALS_FILE, output, 'utf8')
+    return
+  }
+  let end = start + 1
+  while (end < lines.length && /^\s/.test(lines[end])) end += 1
+  const output = [...lines.slice(0, start), ...block, ...lines.slice(end)].join('\n')
+  const temp = `${CREDENTIALS_FILE}.tmf-${process.pid}-${Date.now()}`
+  mkdirSync(path.dirname(CREDENTIALS_FILE), { recursive: true })
+  writeFileSync(temp, output.endsWith('\n') ? output : `${output}\n`, 'utf8')
+  renameSync(temp, CREDENTIALS_FILE)
+}
+function yamlCredentialsStore() {
+  const store = {
+    async get(key) {
+      const { refs } = readYamlRefs()
+      return refs.get(String(key))
+    },
+    async set(key, value) {
+      const { raw, refs } = readYamlRefs()
+      refs.set(String(key), String(value ?? ''))
+      writeYamlRefs(refs, raw)
+    },
+    async delete(key) {
+      const { raw, refs } = readYamlRefs()
+      refs.delete(String(key))
+      writeYamlRefs(refs, raw)
+    },
+    async unset(key) { return this.delete(key) },
+    async list() { return [...readYamlRefs().refs.keys()] },
+    async resolve(key) {
+      const value = await this.get(key)
+      return value === undefined ? undefined : { value, ref: String(key) }
+    },
+    async describe(key) {
+      const value = await this.get(key)
+      return { configured: value !== undefined && value !== '', writable: true, ref: String(key) }
+    },
+  }
+  return store
+}
 let credentialsReady = 'unavailable'
 try {
   const credentialsLocal = await import(
@@ -94,24 +194,32 @@ try {
   }
   if (typeof service?.describe !== 'function') throw new Error('credentials service did not start')
   await service.describe('__BRIDGE_PROBE__')
-  ctx.credentials = service
+  ctx.credentials = wrapFreshCredentials(service, CREDENTIALS_FILE)
   credentialsReady = CREDENTIALS_FILE
 } catch (error) {
-  const fallback = new Map()
-  ctx.credentials = {
-    async get(key) { return fallback.get(key) },
-    async set(key, value) { fallback.set(key, value) },
-    async delete(key) { fallback.delete(key) },
-    async list() { return [...fallback.keys()] },
-    async resolve(key) {
-      const value = fallback.get(key)
-      return value === undefined ? undefined : { value, ref: key }
-    },
-    async describe() { return { configured: false, writable: true } },
-    async unset(key) { fallback.delete(key) },
+  try {
+    const store = yamlCredentialsStore()
+    await store.describe('__BRIDGE_PROBE__')
+    ctx.credentials = store
+    credentialsReady = CREDENTIALS_FILE
+    pushLog('warn', `dsh-credentials-local unavailable, using persistent YAML store: ${String(error?.message ?? error)}`)
+  } catch (yamlError) {
+    const fallback = new Map()
+    ctx.credentials = {
+      async get(key) { return fallback.get(key) },
+      async set(key, value) { fallback.set(key, value) },
+      async delete(key) { fallback.delete(key) },
+      async list() { return [...fallback.keys()] },
+      async resolve(key) {
+        const value = fallback.get(key)
+        return value === undefined ? undefined : { value, ref: key }
+      },
+      async describe() { return { configured: false, writable: true } },
+      async unset(key) { fallback.delete(key) },
+    }
+    credentialsReady = `memory-fallback: ${String(yamlError?.message ?? yamlError)}`
+    pushLog('error', `credentials unavailable, falling back to memory: ${credentialsReady}`)
   }
-  credentialsReady = `memory-fallback: ${String(error?.message ?? error)}`
-  logs.push(['error', `credentials unavailable, falling back to memory: ${credentialsReady}`])
 }
 ctx.llm = {
   registerAdapter() {},
@@ -149,7 +257,7 @@ try {
   attachmentsReady = path.join(ATTACHMENTS_HOME, 'attachments', 'v1')
 } catch (error) {
   attachmentsReady = `unavailable: ${String(error?.message ?? error)}`
-  logs.push(['warn', `attachments unavailable, image input will be rejected: ${attachmentsReady}`])
+  pushLog('warn', `attachments unavailable, image input will be rejected: ${attachmentsReady}`)
 }
 
 // ── 绝不让桥抢走 DSH 的 openai-gateway 端口 ──
@@ -212,10 +320,15 @@ function isPortOpen(port) {
   })
 }
 
-/** 插件网关的调用密钥：与 Python 侧读的是同一个文件。 */
+/** 插件网关的调用密钥：与 Python 侧保持同一解析顺序（环境变量 -> DSH_CHANNEL_PACK_STATE_DIR/DSH_HOME -> ~/.dsh）。 */
 function readGatewayKey() {
+  const fromEnv = process.env.DSH_OPENAI_GATEWAY_API_KEY?.trim()
+  if (fromEnv) return fromEnv
+  const home = process.env.DSH_CHANNEL_PACK_STATE_DIR?.trim()
+    || process.env.DSH_HOME?.trim()
+    || path.join(homedir(), '.dsh')
   try {
-    const file = path.join(homedir(), '.dsh', 'openai-gateway', 'api-key')
+    const file = path.join(home, 'openai-gateway', 'api-key')
     const value = readFileSync(file, 'utf8').trim()
     return value || undefined
   } catch {
@@ -233,10 +346,16 @@ function readGatewayKey() {
 async function startGatewayOn(port) {
   if (gatewayStarted) return
   const script = fileURLToPath(new URL('./pack_gateway.mjs', import.meta.url))
-  const child = spawn(process.execPath, ['--import', loaderUrl(), script], {
+  // Windows ESM treats a raw `C:\\...` argument as a protocol name. Pass the
+  // child entry point as file:// just like the loader, otherwise gateway.ensure
+  // fails after the bridge itself has already loaded successfully.
+  const scriptUrl = pathToFileURL(script).href
+  const child = spawn(process.execPath, ['--import', loaderUrl(), scriptUrl], {
     env: {
       ...process.env,
       DSH_PACK_HOME: DSH_HOME,
+      ...(DSH_MODULES ? { DSH_NODE_MODULES: DSH_MODULES } : {}),
+      TMF_BRIDGE_PARENT_PID: String(process.pid),
       // 不传 DSH_PACK_PATCHED：备用网关必须和桥使用同一份**原件**，
       // 否则 pack.js 的同级资源（wasm 等）又会对不上。
       DSH_OPENAI_GATEWAY_ENABLED: '1',
@@ -248,8 +367,12 @@ async function startGatewayOn(port) {
     windowsHide: true,
   })
   gatewayChild = child
+  const MAX_STDERR = 8192
   let stderr = ''
-  child.stderr.on('data', (chunk) => { stderr += String(chunk) })
+  child.stderr.on('data', (chunk) => {
+    stderr += String(chunk)
+    if (stderr.length > MAX_STDERR) stderr = stderr.slice(-MAX_STDERR)
+  })
   child.stdout.on('data', () => {})
   child.on('exit', () => {
     // 子进程自己退了（崩溃/端口被占）：允许下一次 ensure 重新拉起。
@@ -444,6 +567,175 @@ async function qoderCheckinStatus(token, product) {
   }
 }
 
+const RACCOON_CLAIM_URL = 'https://xiaohuanxiong.com/work'
+const RACCOON_BROWSER_TIMEOUT_MS = 12000
+
+function raccoonBrowserPath() {
+  const configured = process.env.RACCOON_BROWSER_PATH
+  if (configured && existsSync(configured)) return configured
+  const candidates = process.platform === 'win32'
+    ? [
+        'C:/Program Files/Google/Chrome/Application/chrome.exe',
+        'C:/Program Files (x86)/Google/Chrome/Application/chrome.exe',
+        'C:/Program Files/Microsoft/Edge/Application/msedge.exe',
+        'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
+      ]
+    : ['google-chrome', 'chromium', 'chromium-browser', 'microsoft-edge']
+  return candidates.find(candidate => process.platform !== 'win32' || existsSync(candidate))
+}
+
+function sleep(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms))
+}
+
+async function raccoonDevtoolsPort(profile) {
+  const marker = path.join(profile, 'DevToolsActivePort')
+  for (let attempt = 0; attempt < 120; attempt += 1) {
+    try {
+      const port = Number(readFileSync(marker, 'utf8').split(/\r?\n/, 1)[0])
+      if (Number.isInteger(port) && port > 0 && port < 65536) return port
+    } catch {
+      // Chrome writes DevToolsActivePort after the process starts.
+    }
+    await sleep(100)
+  }
+  throw new Error('Raccoon 浏览器调试端口未就绪')
+}
+
+async function raccoonDevtoolsTarget(port) {
+  for (let attempt = 0; attempt < 40; attempt += 1) {
+    try {
+      const response = await fetch(`http://127.0.0.1:${port}/json/list`, {
+        signal: AbortSignal.timeout(1000),
+      })
+      if (response.ok) {
+        const targets = await response.json()
+        const page = targets.find(item => item?.type === 'page' && item.webSocketDebuggerUrl)
+        if (page) return page
+      }
+    } catch {
+      // The DevTools HTTP endpoint can lag behind the marker file by a moment.
+    }
+    await sleep(100)
+  }
+  throw new Error('Raccoon 浏览器页面未就绪')
+}
+
+async function raccoonCdp(url) {
+  if (typeof globalThis.WebSocket !== 'function') {
+    throw new Error('当前 Node 运行时没有 WebSocket，无法打开 Raccoon 账号页')
+  }
+  const socket = new globalThis.WebSocket(url)
+  const pending = new Map()
+  let sequence = 0
+  let opened = false
+  const failPending = (error) => {
+    for (const { reject } of pending.values()) reject(error)
+    pending.clear()
+  }
+  socket.addEventListener('message', event => {
+    try {
+      const message = JSON.parse(String(event.data))
+      const entry = pending.get(message.id)
+      if (!entry) return
+      pending.delete(message.id)
+      if (message.error) entry.reject(new Error(String(message.error.message || 'DevTools 调用失败')))
+      else entry.resolve(message.result || {})
+    } catch {
+      // Ignore DevTools events that are not responses to a request.
+    }
+  })
+  socket.addEventListener('error', () => failPending(new Error('Raccoon 浏览器连接失败')))
+  socket.addEventListener('close', () => failPending(new Error('Raccoon 浏览器连接已关闭')))
+  await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('Raccoon 浏览器连接超时')), RACCOON_BROWSER_TIMEOUT_MS)
+    socket.addEventListener('open', () => {
+      clearTimeout(timer)
+      opened = true
+      resolve()
+    }, { once: true })
+    socket.addEventListener('error', () => {
+      clearTimeout(timer)
+      reject(new Error('Raccoon 浏览器连接失败'))
+    }, { once: true })
+  })
+  const call = (method, params = {}) => new Promise((resolve, reject) => {
+    if (!opened) { reject(new Error('Raccoon 浏览器连接未打开')); return }
+    const id = ++sequence
+    const timer = setTimeout(() => {
+      pending.delete(id)
+      reject(new Error(`DevTools ${method} 超时`))
+    }, RACCOON_BROWSER_TIMEOUT_MS)
+    pending.set(id, {
+      resolve: value => { clearTimeout(timer); resolve(value) },
+      reject: error => { clearTimeout(timer); reject(error) },
+    })
+    socket.send(JSON.stringify({ id, method, params }))
+  })
+  return { call, close: () => socket.close() }
+}
+
+async function openRaccoonClaim(payload) {
+  if (credentialsReady === 'unavailable' || credentialsReady.startsWith('memory-fallback:')) {
+    throw new Error('账号凭据存储不可用，无法打开指定 Raccoon 账号')
+  }
+  const accountId = payload?.accountId
+  if (typeof accountId !== 'string' || accountId === '') throw new Error('缺少 Raccoon 账号')
+  const listed = await rpc('account.list', { provider: 'raccoon' })
+  const account = (listed?.accounts ?? []).find(row => row?.id === accountId)
+  if (!account || typeof account.credentialRef !== 'string' || account.credentialRef === '') {
+    throw new Error('Raccoon 账号不存在或没有凭据')
+  }
+  const resolved = await ctx.credentials.resolve(account.credentialRef)
+  let credential
+  try { credential = JSON.parse(resolved?.value ?? '') } catch { throw new Error('Raccoon 账号凭据格式无效') }
+  const accessToken = credential?.access_token ?? credential?.accessToken
+  if (typeof accessToken !== 'string' || accessToken === '') throw new Error('Raccoon 账号没有可用令牌')
+  const browser = raccoonBrowserPath()
+  if (!browser) throw new Error('找不到 Chrome 或 Edge，请设置 RACCOON_BROWSER_PATH')
+
+  const profile = mkdtempSync(path.join(tmpdir(), 'tmf-raccoon-'))
+  const child = spawn(browser, [
+    '--remote-debugging-port=0',
+    `--user-data-dir=${profile}`,
+    '--no-first-run',
+    '--no-default-browser-check',
+    '--window-size=1400,950',
+    '--lang=zh-CN',
+    'about:blank',
+  ], { stdio: 'ignore', detached: true, windowsHide: false })
+  child.unref?.()
+  const port = await raccoonDevtoolsPort(profile)
+  const target = await raccoonDevtoolsTarget(port)
+  const cdp = await raccoonCdp(target.webSocketDebuggerUrl)
+  try {
+    await cdp.call('Page.enable')
+    await cdp.call('Network.enable')
+    await cdp.call('Page.navigate', { url: 'https://xiaohuanxiong.com/' })
+    await sleep(700)
+    const cookies = [
+      ['xhx_token', accessToken],
+      ['raccoon_token', accessToken],
+      ['raccoon_refresh_token', credential?.refresh_token ?? credential?.refreshToken ?? ''],
+      ['user_id', String(credential?.user_id ?? credential?.userId ?? '')],
+      ['user_name', String(credential?.nickname ?? account.nickname ?? '')],
+    ]
+    for (const [name, value] of cookies) {
+      if (value === '') continue
+      const result = await cdp.call('Network.setCookie', {
+        name, value, domain: '.xiaohuanxiong.com', path: '/', secure: true,
+      })
+      if (result.success === false) throw new Error(`Raccoon 账号会话写入失败（${name}）`)
+    }
+    await cdp.call('Page.navigate', { url: RACCOON_CLAIM_URL })
+    await sleep(900)
+    await cdp.call('Page.bringToFront')
+  } finally {
+    cdp.close()
+  }
+  return { ok: true, accountId, nickname: account.nickname || credential?.nickname || '', url: RACCOON_CLAIM_URL }
+}
+
 const handlers = {
   async ping() {
     return { channels: CHANNELS, bridge: 'pack', pack: PACK }
@@ -503,30 +795,37 @@ const handlers = {
     const listed = await rpc('account.list', { provider })
     const accounts = (listed?.accounts ?? []).filter(
       row => typeof row.id === 'string' && typeof row.credentialRef === 'string')
-    const results = []
-    for (const entry of accounts) {
-      try {
-        const resolved = await ctx.credentials.resolve(entry.credentialRef)
-        if (resolved?.value === undefined) {
-          results.push({ accountId: entry.id, nickname: entry.nickname, status: null })
-          continue
+    const results = new Array(accounts.length)
+    const concurrency = Math.min(4, Math.max(1, accounts.length))
+    let cursor = 0
+    const worker = async () => {
+      while (cursor < accounts.length) {
+        const idx = cursor++
+        const entry = accounts[idx]
+        try {
+          const resolved = await ctx.credentials.resolve(entry.credentialRef)
+          if (resolved?.value === undefined) {
+            results[idx] = { accountId: entry.id, nickname: entry.nickname, status: null }
+            continue
+          }
+          const credential = JSON.parse(resolved.value)
+          const token = await qoderQueryToken(credential, product)
+          if (token === undefined) {
+            results[idx] = { accountId: entry.id, nickname: entry.nickname, status: null }
+            continue
+          }
+          results[idx] = {
+            accountId: entry.id,
+            nickname: entry.nickname,
+            status: await qoderCheckinStatus(token, product),
+          }
+        } catch (error) {
+          pushLog('warn', `[channel-pack] qoder.checkinStatus ${entry.id} 失败: ${String(error)}`)
+          results[idx] = { accountId: entry.id, nickname: entry.nickname, status: null }
         }
-        const credential = JSON.parse(resolved.value)
-        const token = await qoderQueryToken(credential, product)
-        if (token === undefined) {
-          results.push({ accountId: entry.id, nickname: entry.nickname, status: null })
-          continue
-        }
-        results.push({
-          accountId: entry.id,
-          nickname: entry.nickname,
-          status: await qoderCheckinStatus(token, product),
-        })
-      } catch (error) {
-        logs.push(['warn', `[channel-pack] qoder.checkinStatus ${entry.id} 失败: ${String(error)}`])
-        results.push({ accountId: entry.id, nickname: entry.nickname, status: null })
       }
     }
+    await Promise.all(Array.from({ length: concurrency }, worker))
     return { accounts: results }
   },
   async 'account.create'(payload) {
@@ -556,6 +855,9 @@ const handlers = {
   async 'account.list'(payload) {
     const value = await rpc('account.list', { provider: PACK_PROVIDER(payload?.provider ?? '') })
     return value
+  },
+  async 'raccoon.openClaim'(payload) {
+    return await openRaccoonClaim(payload)
   },
   async 'account.delete'(payload) {
     return await rpc('account.delete', { accountId: payload?.accountId })
@@ -604,6 +906,49 @@ const handlers = {
       address: { host: '127.0.0.1', port },
       apiKey: readGatewayKey(),
       spawned: true,
+    }
+  },
+  async 'credits.balances'(payload) {
+    const provider = PACK_PROVIDER(payload?.provider ?? '')
+    const value = await rpc('credits.balances', payload)
+    if (provider !== 'codearts' || !Array.isArray(value?.accounts)) return value
+    const expired = value.accounts.filter((row) =>
+      typeof row?.accountId === 'string'
+      && typeof row?.error === 'string'
+      && /APIG\.0602|security token has expired/i.test(row.error),
+    )
+    if (expired.length === 0) return value
+    // CodeArts 的 security_token 仅 2 小时有效；查积分遇到 APIG.0602 时先同步磁盘
+    // 并按需续期一次再重查，避免电脑休眠或后台续期尚未触发时被控制台误标为「需重登」。
+    await ctx.credentials?.syncFromDisk?.(true)
+    const listed = await rpc('account.list', { provider: 'codearts' }).catch(() => null)
+    const byId = new Map((listed?.accounts ?? []).map((row) => [row.id, row]))
+    const refreshErrors = new Map()
+    let refreshedAny = false
+    for (const row of expired) {
+      const account = byId.get(row.accountId)
+      if (account && account.refreshable === false) continue
+      try {
+        await rpc('account.refresh', { accountId: row.accountId, force: true })
+        refreshedAny = true
+      } catch (error) {
+        const message = String(error?.message ?? error)
+        pushLog('warn', `[channel-pack] codearts credits.balances 自动续期 ${row.accountId} 失败: ${message}`)
+        refreshErrors.set(row.accountId, message)
+      }
+    }
+    if (!refreshedAny && refreshErrors.size === 0) return value
+    const retried = refreshedAny
+      ? await rpc('credits.balances', payload).catch(() => value)
+      : value
+    if (refreshErrors.size === 0 || !Array.isArray(retried?.accounts)) return retried
+    return {
+      ...retried,
+      accounts: retried.accounts.map((row) => {
+        const err = refreshErrors.get(row?.accountId)
+        if (!err || row?.balance) return row
+        return { ...row, error: err }
+      }),
     }
   },
   // 其余方法一律原样转发，避免桥接层成为能力瓶颈。

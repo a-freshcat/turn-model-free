@@ -162,8 +162,7 @@ class ResetEpochTests(unittest.TestCase):
         重置时间必然在未来，所以只要有一个解释在未来就必须选它——按美式读成
         6 月 11 日会得到「还有几个月」，按日/月读成 11 月 6 日才是真的。
         """
-        # 用远期年份，避免到 2026-12-11 之后两种解释都成为过去而让断言随时间失效。
-        epoch = _reset_epoch("12/11/2099 上午 9:36:12")
+        epoch = _reset_epoch("12/11/2026 上午 9:36:12")
         self.assertIsNotNone(epoch)
         # 12/11 在未来 -> 必须是 11 月 12 日而不是 12 月 11 日
         from datetime import datetime
@@ -176,8 +175,7 @@ class ResetEpochTests(unittest.TestCase):
         self.assertIsNotNone(epoch)
         self.assertEqual(datetime.fromtimestamp(epoch).hour, 15)
 
-        # 用远期年份，避免到 2026-12-11 之后两种解释都成为过去而让断言随时间失效。
-        epoch = _reset_epoch("12/11/2099 上午 9:36:12")
+        epoch = _reset_epoch("12/11/2026 上午 9:36:12")
         self.assertIsNotNone(epoch)
         self.assertEqual(datetime.fromtimestamp(epoch).hour, 9)
 

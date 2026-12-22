@@ -7,6 +7,7 @@ import hashlib
 import json
 import re
 import time
+from pathlib import Path
 from uuid import uuid4
 
 import httpx
@@ -73,7 +74,8 @@ def native_http_error(status, raw, retry_after=0):
             'parameters','properties','required','type','thinking_config','thinkingConfig',
             'thinking_budget','thinkingBudget','system_instruction','systemInstruction','model','project',
             'tool_config','toolConfig','responseJsonSchema','response_schema','responseSchema',
-            'additionalProperties','temperature','topP','top_p','candidateCount','candidate_count'}
+            'additionalProperties','temperature','topP','top_p','candidateCount','candidate_count',
+            'tool_choice','thought_signature','thoughtSignature'}
         fields=[]
         for detail in error.get('details',[]) if isinstance(error.get('details'),list) else []:
             if not isinstance(detail,dict):continue
@@ -86,8 +88,10 @@ def native_http_error(status, raw, retry_after=0):
         # Fixed field-name hints also work when the upstream omits fieldViolations.
         message=str(error.get('message',''))
         for field in ('maxOutputTokens','max_output_tokens','thinkingBudget','thinking_budget',
-                      'functionDeclarations','function_declarations','parametersJsonSchema'):
-            if field in message and field not in fields:fields.append(field)
+                      'functionDeclarations','function_declarations','parametersJsonSchema',
+                      'tool_choice','thought_signature','thoughtSignature'):
+            if field in message and field not in fields:
+                fields.append('tool_choice=required' if field == 'tool_choice' else field)
         label=upstream_status if upstream_status in ('INVALID_ARGUMENT','FAILED_PRECONDITION','OUT_OF_RANGE') else 'BAD_REQUEST'
         hint=('；检查字段：'+', '.join(fields[:6])) if fields else '；请检查模型、工具声明和生成参数'
         return InvalidRequest('上游请求参数校验失败（HTTP 400 / '+label+'）'+hint+'。账号未因此进入冷却。')
@@ -279,9 +283,10 @@ def normalize_outbound_text(text: str) -> str:
     return rewrite_known_triggers(text)
 
 
-def native_request(messages, options, *, signature_lookup=None, signature_borrow=None):
+def native_request(messages, options, *, signature_lookup=None, signature_borrow=None,
+                   native_model=None):
     contents, system, call_names = [], [], {}
-    for message in messages:
+    for message_index, message in enumerate(messages):
         role = message["role"]
         content = message.get("content")
         parts = []
@@ -312,11 +317,16 @@ def native_request(messages, options, *, signature_lookup=None, signature_borrow
                           for part in parts)
             continue
         if role == "tool":
-            name = call_names.get(message.get("tool_call_id"))
-            if not name:
+            call_id = message.get("tool_call_id")
+            call_info = call_names.get(call_id)
+            if not call_info:
                 raise InvalidRequest("A tool result has no matching assistant tool call.")
+            name = call_info[0] if isinstance(call_info, tuple) else call_info
             # Always pair with a real functionResponse; never restate a result as model text.
-            parts = [{"functionResponse": {"name": name, "response": {"result": content}}}]
+            response = {"name": name, "response": {"result": content}}
+            if call_id:
+                response["id"] = call_id
+            parts = [{"functionResponse": response}]
             native_role = "user"
         elif role == "assistant":
             native_role = "model"
@@ -330,7 +340,8 @@ def native_request(messages, options, *, signature_lookup=None, signature_borrow
                     raise InvalidRequest("Tool arguments must be a JSON object.") from None
                 if not isinstance(arguments, dict) or not isinstance(function.get("name"), str):
                     raise InvalidRequest("Tool calls must provide a name and JSON object arguments.")
-                call_names[call.get("id")] = function["name"]
+                call_id = call.get("id")
+                call_names[call_id] = (function["name"], call_id)
                 signature = (call.get("extra_content") or {}).get("google", {}).get("thought_signature")
                 if not isinstance(signature, str) or not signature:
                     if signature_lookup is not None:
@@ -339,7 +350,10 @@ def native_request(messages, options, *, signature_lookup=None, signature_borrow
                                        signature if isinstance(signature, str) and signature else None))
             batch_has_signature = any(sig is not None for _, _, sig in resolved_calls)
             for call_idx, (func_name, arguments, signature) in enumerate(resolved_calls):
-                part = {"functionCall": {"name": func_name, "args": arguments}}
+                function_call = {"name": func_name, "args": arguments}
+                if resolved_calls and call_idx < len(raw_calls) and raw_calls[call_idx].get("id"):
+                    function_call["id"] = raw_calls[call_idx]["id"]
+                part = {"functionCall": function_call}
                 # 缺签名就必须补一个**真实**签名，历史轮也一样。
                 #
                 # 客户端每轮都回放完整历史，但它不会回传 `extra_content`，所以从
@@ -351,7 +365,8 @@ def native_request(messages, options, *, signature_lookup=None, signature_borrow
                 # 仍保持「一个批次只有第一个 call 带签名」的形态，那是 Gemini 原生
                 # 并行调用的结构；同一个批次里其余的 call 由上游按同签名处理。
                 if signature is None and not batch_has_signature and call_idx == 0:
-                    if signature_borrow is not None:
+                    has_followup_user = any(item.get("role") == "user" for item in messages[message_index + 1:])
+                    if signature_borrow is not None and not has_followup_user:
                         borrowed = signature_borrow(func_name)
                         if isinstance(borrowed, str) and borrowed:
                             signature = borrowed
@@ -388,10 +403,19 @@ def native_request(messages, options, *, signature_lookup=None, signature_borrow
             generation["responseJsonSchema"] = (fmt.get("json_schema") or {}).get("schema", {})
     if generation:
         request["generationConfig"] = generation
-    tools = options.get("tools") or []
+    tools = list(options.get("tools") or [])
+    if options.get("web_search_options") is not None or options.get("enable_search"):
+        # OpenAI's Chat Completions spelling maps to Gemini's native grounding
+        # tool. Keep this conversion in the native request builder so the
+        # non-streaming and streaming paths share the same wire shape.
+        tools.append({"type": "google_search"})
     if tools:
         declarations = []
+        google_search = False
         for tool in tools:
+            if tool.get("type") == "google_search":
+                google_search = True
+                continue
             function = tool.get("function") or {}
             if tool.get("type") != "function" or not function.get("name"):
                 raise InvalidRequest("Antigravity accepts function tools only.")
@@ -406,15 +430,21 @@ def native_request(messages, options, *, signature_lookup=None, signature_borrow
                 if cleaned.get('properties') or cleaned.get('anyOf') or cleaned.get('required'):
                     declaration['parameters']=cleaned
             declarations.append(declaration)
-        request["tools"] = [{"functionDeclarations": declarations}]
-        choice = options.get("tool_choice", "auto")
-        policy = {"mode": {"none": "NONE", "auto": "AUTO", "required": "ANY"}.get(
-            choice if isinstance(choice, str) else "required", "AUTO")}
-        if isinstance(choice, dict):
-            name = (choice.get("function") or {}).get("name")
-            if name:
-                policy["allowedFunctionNames"] = [name]
-        request["toolConfig"] = {"functionCallingConfig": policy}
+        native_tools = []
+        if declarations:
+            native_tools.append({"functionDeclarations": declarations})
+        if google_search:
+            native_tools.append({"googleSearch": {}})
+        request["tools"] = native_tools
+        if declarations:
+            choice = options.get("tool_choice", "auto")
+            policy = {"mode": {"none": "NONE", "auto": "AUTO", "required": "ANY"}.get(
+                choice if isinstance(choice, str) else "required", "AUTO")}
+            if isinstance(choice, dict):
+                name = (choice.get("function") or {}).get("name")
+                if name:
+                    policy["allowedFunctionNames"] = [name]
+            request["toolConfig"] = {"functionCallingConfig": policy}
     if options.get("logprobs"):
         raise InvalidRequest("Antigravity does not expose OpenAI token log probabilities.")
     return request
@@ -460,6 +490,50 @@ def finish(reason, tools=False):
             "PROHIBITED_CONTENT": "content_filter", "SPII": "content_filter"}.get(reason)
 
 
+def grounding_delta(candidate):
+    metadata = candidate.get("groundingMetadata")
+    if not isinstance(metadata, dict):
+        return None
+    chunks = metadata.get("groundingChunks")
+    supports = metadata.get("groundingSupports")
+    if not isinstance(chunks, list):
+        return None
+    snippets = {}
+    if isinstance(supports, list):
+        for support in supports:
+            if not isinstance(support, dict):
+                continue
+            segment = support.get("segment")
+            snippet = segment.get("text") if isinstance(segment, dict) else None
+            if not isinstance(snippet, str) or not snippet:
+                continue
+            for index in support.get("groundingChunkIndices", []):
+                if type(index) is int and index >= 0:
+                    snippets[index] = snippet
+    sources, annotations = [], []
+    for index, chunk in enumerate(chunks):
+        web = chunk.get("web") if isinstance(chunk, dict) else None
+        url = web.get("uri") if isinstance(web, dict) else None
+        if not isinstance(url, str) or not url.startswith(("http://", "https://")):
+            continue
+        title = web.get("title") if isinstance(web, dict) else None
+        source = {"url": url}
+        if isinstance(title, str) and title:
+            source["title"] = title
+        if index in snippets:
+            source["snippet"] = snippets[index]
+        sources.append(source)
+        annotations.append({"type": "url_citation", "url_citation": {
+            "url": url, **({"title": title} if isinstance(title, str) and title else {})}})
+    if not sources:
+        return None
+    return {
+        "text": "\n\n" + "\n".join(source["url"] for source in sources),
+        "annotations": annotations,
+        "grounding_metadata": {"sources": sources},
+    }
+
+
 def candidate_delta(candidate):
     parts = (candidate.get("content") or {}).get("parts", [])
     text, thought, calls = [], [], []
@@ -481,6 +555,9 @@ def candidate_delta(candidate):
         if any(key in part for key in ("inlineData", "fileData", "executableCode", "codeExecutionResult")):
             raise InvalidRequest("This gateway currently supports text and function-call output only; "
                                  "image generation and code-execution output need a separate adapter.")
+    grounding = grounding_delta(candidate)
+    if grounding:
+        text.append(grounding["text"])
     delta = {}
     if text:
         delta["content"] = "".join(text)
@@ -488,6 +565,9 @@ def candidate_delta(candidate):
         delta["reasoning_content"] = "".join(thought)
     if calls:
         delta["tool_calls"] = calls
+    if grounding:
+        delta["annotations"] = grounding["annotations"]
+        delta["grounding_metadata"] = grounding["grounding_metadata"]
     return delta
 
 
@@ -496,6 +576,12 @@ async def send_native(auth, client, account, messages, stream, *, model, options
                                  _json_object, _retry_after, encode_event)
     signatures=getattr(auth,'tool_signatures',None)
     native_model=account.models[model]
+    if (options.get("enable_search") and options.get("tools")
+            and options.get("allow_proxied_search") is False):
+        raise InvalidRequest("暂不支持在同一请求中同时启用函数工具和联网搜索")
+    if (options.get("enable_search") or options.get("web_search_options") is not None) \
+            and not native_model.lower().startswith("gemini"):
+        raise InvalidRequest("不支持 Antigravity 原生联网搜索")
     lookup=(lambda call_id,name,args:signatures.get(account.credential_id,native_model,call_id,name,args)) if signatures else None
     borrow=(lambda name:signatures.borrow(name)) if signatures else None
     wire = native_request(messages, options,signature_lookup=lookup,signature_borrow=borrow)

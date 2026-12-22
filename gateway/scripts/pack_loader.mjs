@@ -1,8 +1,9 @@
 // ESM 解析钩子：把 pack.js 里的裸包名 @deepseek-ai/* 指向宿主 DSH 的实现。
 //
-// 为什么不直接改 pack.js 或往运行时目录塞 node_modules：
-//   pack.js 里的 @deepseek-ai/* 是宿主提供的依赖，随 DSH 安装位置变化。改动运行时
-//   会让「到底跑的是哪份代码」失去确定性。解析钩子只影响本次进程，不改任何磁盘文件。
+// 为什么不直接改 pack.js 或往插件目录塞 node_modules：
+//   pack.js 装在 ~/.dsh/profiles/desktop/node_modules/ 下，是 dsh-our-free-model
+//   这个已安装插件的产物。改动它会让「插件到底跑的是哪份代码」失去确定性，
+//   也会被下次插件更新覆盖。解析钩子只影响本次进程，不改任何磁盘上的既有文件。
 import { createRequire } from 'node:module'
 import { pathToFileURL } from 'node:url'
 import { findDshModules } from './dsh_modules.mjs'
@@ -26,6 +27,20 @@ export async function resolve(specifier, context, next) {
   if (!PEERS.has(specifier)) return next(specifier, context)
   let url = resolved.get(specifier)
   if (url === undefined) {
+    // The installed DSH profile on this machine has Cordis and dsh-llm but
+    // lacks the tiny dsh-credentials package.  The channel-pack only needs
+    // its stable credentialRef helper.  Route that helper to our local shim
+    // while the real credential values remain in the persistent YAML store
+    // mounted by pack_bridge.mjs.
+    if (specifier === '@deepseek-ai/dsh-credentials') {
+      try {
+        url = pathToFileURL(require.resolve(specifier)).href
+      } catch {
+        url = new URL('./shims/dsh-credentials.mjs', import.meta.url).href
+      }
+      resolved.set(specifier, url)
+      return { url, shortCircuit: true }
+    }
     try {
       url = pathToFileURL(require.resolve(specifier)).href
     } catch (error) {

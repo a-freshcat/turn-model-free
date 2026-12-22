@@ -63,6 +63,27 @@ class PluginGateway:
         self.routing = {}
         self._bridge_active = False
         self._models: list[str] | None = None
+        self._client: httpx.AsyncClient | None = None
+
+    def _is_loopback(self) -> bool:
+        return self.host in {"127.0.0.1", "localhost", "::1"}
+
+    def _get_client(self) -> httpx.AsyncClient:
+        """复用持久回环连接池，避免 Windows 上每次新建 AsyncClient 加载系统证书库（~280ms）。"""
+        if self._client is None or getattr(self._client, "is_closed", False):
+            self._client = httpx.AsyncClient(
+                timeout=httpx.Timeout(self.timeout + 240, connect=5),
+                trust_env=False,
+                verify=not self._is_loopback(),
+                limits=httpx.Limits(max_connections=32, max_keepalive_connections=16),
+            )
+        return self._client
+
+    async def aclose(self) -> None:
+        client, self._client = self._client, None
+        if client is not None and not getattr(client, "is_closed", False):
+            with anyio.CancelScope(shield=True):
+                await client.aclose()
 
     async def _ensure_bridge_gateway(self) -> bool:
         """DSH 桌面端的 8326 没起时，请桥在**备用端口**（18326）拉起同源网关。
@@ -137,20 +158,21 @@ class PluginGateway:
             headers = self.headers()
         except PluginGatewayError:
             raise
+        client = self._get_client()
+        probe_timeout = httpx.Timeout(self.timeout, connect=4)
         try:
-            async with httpx.AsyncClient(timeout=httpx.Timeout(self.timeout, connect=4),
-                                         trust_env=False) as client:
-                response = await client.get(self.base_url + "/v1/models", headers=headers)
+            response = await client.get(
+                self.base_url + "/v1/models", headers=headers, timeout=probe_timeout,
+            )
         except httpx.HTTPError as exc:
             # 8326 没起时先请桥拉起备用网关，再试一次 —— 否则程序冷启动后
             # 第一次读模型清单必然失败，用户得先手动触发一次对话。
             if await self._ensure_bridge_gateway():
                 try:
-                    async with httpx.AsyncClient(
-                            timeout=httpx.Timeout(self.timeout, connect=4),
-                            trust_env=False) as retry_client:
-                        response = await retry_client.get(
-                            self.base_url + "/v1/models", headers=self.headers())
+                    response = await self._get_client().get(
+                        self.base_url + "/v1/models", headers=self.headers(),
+                        timeout=probe_timeout,
+                    )
                 except httpx.HTTPError as retry_exc:
                     raise PluginGatewayError(
                         f"连不上插件网关 {self.base_url}（{type(retry_exc).__name__}）。"
@@ -193,43 +215,41 @@ class PluginGateway:
         policy = self.routing.get(self.provider_of(body.get("model", "")))
         if policy and not self._bridge_active and not await self._ensure_bridge_gateway():
             raise PluginGatewayError("无法启动支持账号优先设置的本机插件网关，请检查号池连接。")
-        client = httpx.AsyncClient(timeout=httpx.Timeout(self.timeout + 240, connect=5),
-                                   trust_env=False)
-        try:
-            for attempt in range(2):
-                headers = {**self.headers(), "Content-Type": "application/json",
-                           "Accept": "text/event-stream" if stream else "application/json"}
-                if policy:
-                    # Only the managed local gateway consumes this header.
-                    headers["X-TMF-Routing"] = json.dumps(policy, ensure_ascii=True)
-                request = client.build_request("POST", self.base_url + "/v1/chat/completions",
-                                               headers=headers, json=body)
-                try:
-                    response = await client.send(request, stream=True)
-                    break
-                except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
-                    # 只在尚未建立连接时切换一次，避免重复发送已提交的对话。
-                    if attempt == 0 and await self._ensure_bridge_gateway():
-                        continue
-                    raise PluginGatewayError(
-                        f"转发到插件网关失败（{type(exc).__name__}）。"
-                        + self._connect_help()) from None
-                except httpx.HTTPError as exc:
-                    raise PluginGatewayError(
-                        f"插件网关 {request.url.host}:{request.url.port} 通信中断"
-                        f"（{type(exc).__name__}，请求体 {len(request.content)} 字节）。"
-                        "请重试，若长会话反复失败，请压缩上下文或减少图片附件。") from None
-        except BaseException:
-            with anyio.CancelScope(shield=True):
-                await client.aclose()
-            raise
-        return _OwnedResponse(response, client)
+        client = self._get_client()
+        for attempt in range(2):
+            headers = {**self.headers(), "Content-Type": "application/json",
+                       "Accept": "text/event-stream" if stream else "application/json"}
+            if policy:
+                # Only the managed local gateway consumes this header.
+                headers["X-TMF-Routing"] = json.dumps(policy, ensure_ascii=True)
+            request = client.build_request("POST", self.base_url + "/v1/chat/completions",
+                                           headers=headers, json=body)
+            try:
+                response = await client.send(request, stream=True)
+                break
+            except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+                # 只在尚未建立连接时切换一次，避免重复发送已提交的对话。
+                if attempt == 0 and await self._ensure_bridge_gateway():
+                    continue
+                raise PluginGatewayError(
+                    f"转发到插件网关失败（{type(exc).__name__}）。"
+                    + self._connect_help()) from None
+            except httpx.HTTPError as exc:
+                raise PluginGatewayError(
+                    f"插件网关 {request.url.host}:{request.url.port} 通信中断"
+                    f"（{type(exc).__name__}，请求体 {len(request.content)} 字节）。"
+                    "请重试，若长会话反复失败，请压缩上下文或减少图片附件。") from None
+            except BaseException:
+                # 响应头到达前被取消（如暂停/客户端断开）时立即关闭底层连接，避免悬挂。
+                await self.aclose()
+                raise
+        return _OwnedResponse(response)
 
 
 class _OwnedResponse:
-    """带关闭回调的响应包装：读取方结束时一并释放底层 client。"""
+    """响应包装：仅关闭本次流式响应，复用底层持久连接池。"""
 
-    def __init__(self, response: httpx.Response, client: httpx.AsyncClient):
+    def __init__(self, response: httpx.Response, client: httpx.AsyncClient | None = None):
         self._response = response
         self._client = client
 
@@ -241,4 +261,5 @@ class _OwnedResponse:
             try:
                 await self._response.aclose()
             finally:
-                await self._client.aclose()
+                if self._client is not None:
+                    await self._client.aclose()

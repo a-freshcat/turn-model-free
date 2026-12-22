@@ -46,18 +46,23 @@ _RULES = tuple(
     ]
 )
 _PATH_START = re.compile(r"^(?:[A-Za-z]:[\\/]|\\\\|/)")
+_PATH_CANDIDATE = re.compile(r"(?:^|(?<=\s))[\"'`<\[\(]?(?:[A-Za-z]:[\\/]|\\\\|/)")
 _PATHISH = re.compile(r"[\\/]|\.[A-Za-z0-9]{1,8}$")
 _PLACEHOLDER = re.compile(r"\ue000[0-9]+\ue001")
 _QUOTES = {'"': '"', "'": "'", chr(96): chr(96), "<": ">", "[": "]", "(": ")"}
+_L12_TRIGGERS = ("deepseek", "harness", "main", "tokens", "relative")
+_L3_ASCII_TRIGGERS = ("deepseek", "harness", "dsh", "codebuddy", "workbuddy", "main", "tokens", "relative")
 
 
 def _mask_paths(text: str) -> tuple[str, dict[str, str]]:
-    tokens = list(re.finditer(r"\S+", text))
-    segments, paths = [], {}
-    cursor = i = 0
     # If the text already includes the placeholder alphabet, leave it untouched.
     if "\ue000" in text or "\ue001" in text:
         return text, {}
+    if ("/" not in text and "\\" not in text) or _PATH_CANDIDATE.search(text) is None:
+        return text, {}
+    tokens = list(re.finditer(r"\S+", text))
+    segments, paths = [], {}
+    cursor = i = 0
     while i < len(tokens):
         token = tokens[i]
         body = token.group()
@@ -103,6 +108,16 @@ def _mask_paths(text: str) -> tuple[str, dict[str, str]]:
 def _rewrite(text: str, level: int, leading: bool) -> str:
     if not text or "\ue000" in text or "\ue001" in text:
         return text
+    # 快速路径：所有 L1/L2 规则都依赖固定 ASCII 触发词，未命中时直接跳过耗时的路径分词与多轮正则。
+    if level <= 2:
+        lowered = text.lower()
+        if not any(trigger in lowered for trigger in _L12_TRIGGERS):
+            return text
+    elif text.isascii():
+        # 纯 ASCII 文本在 NFKC 下保持不变；未命中任何 L1-L3 触发词可直接跳过。
+        lowered = text.lower()
+        if not any(trigger in lowered for trigger in _L3_ASCII_TRIGGERS):
+            return text
     masked, paths = _mask_paths(text)
 
     def apply(source: str) -> str:

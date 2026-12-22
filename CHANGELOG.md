@@ -1,5 +1,31 @@
 # 版本变更
 
+## v1.7.0 — 2026-12-22
+
+### 新增 ChatGPT (Codex) 原生渠道
+
+- 新增本地 ChatGPT OAuth（PKCE）登录与号池接入（`chatgpt_auth.py`、`chatgpt_driver.py`、`chatgpt_native.py`），内置 `rustls` 原生 TLS 指纹扩展 `codex_tls.pyd`（支持系统代理与常见本机代理自动探测，规避直连 403 地区拦截）。
+- 支持 `/codex/models?client_version=1.0.0` 自动发现可用模型目录（含 `gpt-6.3-astra` 等）与 `/wham/usage` 嵌套配额窗口（周额度 / 5 小时额度进度条与重置倒计时）。
+- 支持 Codex Responses API WebSocket 优先流式传输与 HTTP-SSE 无 `Content-Type` 头自动兼容回退，统一工具调用 `item_id` / `call_id` / `output_index` 槽位映射（修复 DSH 工具调用参数拆分成空工具的 `seq` 报错），补齐思考摘要转发（`reasoning_content`）与标准 `usage` 归一化。
+- 将 `chatgpt_transport`、`chatgpt_ws_*` 等瞬时网络波动纳入瞬时故障与即时重试策略，避免单次抖动锁死账号 10 分钟。
+
+### 修复华为 CodeArts 假过期（重启即好）问题
+
+- 新增 `gateway/scripts/credential_sync.mjs` 并接入 `pack_bridge.mjs` 与 `pack_gateway.mjs`：通过轻量 `statSync` 检测 `.credentials.yaml` 跨进程原子更新并同步重载内存快照，消除多进程轮换一次性 `refresh_token` 后的旧缓存踩踏（`STS5.1806`）。
+- CodeArts 查询积分遇到 2 小时短期凭证过期（`APIG.0602`）时自动按需续期重查；控制台不再把 `refreshable=true` 的 `APIG.0602` 误标成「需重登」。
+- 修复 `CodeArtsAdapter` 2 号账号 401 续期时错刷 1 号账号的问题，改为精确按当前命中的 `accountId` 续期。
+
+### 修复更新检测与在线升级机制
+
+- 控制台启动后自动静默检查一次新版本（不阻塞首屏、离线静默跳过），发现新版主动提示「升级并重启」或提供可点击的 GitHub 下载链接。
+- 更新检测支持系统/本机代理优先 + 直连回退、`User-Agent` 规范头与 12 秒超时；当 `api.github.com` 触发 403/429 匿名限流时，自动回退解析 `/releases/latest` 的 302 跳转（零 API 限额），确保能检测到最新版本。
+- 补齐 `desktop_update.py` 更新白名单（放行根级 `.pyd` 与 `vendor/` 目录），桌面发布包同步内置纯 Python `websockets` 与 `codex_tls.pyd`。
+
+### 启动可靠性与性能优化
+
+- 修复 Python 启动链中的非法语法导入、账号配置根级/字段级详细报错（脱敏且不无限重启无效配置）、`ready_ms` 为空二次异常，以及失败重试次数与频率熔断上限（`startup_guard.py`）。
+- 优化本机回环 HTTP 连接池复用、控制台轮询与启动性能，并限制桌面启动器捕获输出缓冲区上限（32 KiB）。
+
 ## v1.6.4 — 2026-12-18
 
 ### Raccoon 请求与错误分类

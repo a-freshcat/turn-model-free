@@ -27,10 +27,13 @@ LAUNCHER_SOURCE = ROOT / 'launcher' / 'TurnModelFreeLauncher.cs'
 LAUNCHER_ICON = ROOT / 'launcher' / 'app.ico'
 REQUIRED = {
     'gateway/main.py', 'gateway/launch_desktop.py', 'gateway/plugin_gateway.py',
+    'gateway/chatgpt_auth.py', 'gateway/chatgpt_driver.py', 'gateway/startup_guard.py',
     'gateway/scripts/pack_bridge.mjs', 'gateway/scripts/pack_gateway.mjs',
+    'gateway/scripts/credential_sync.mjs',
     'gateway/scripts/patch-raccoon-cooldown.mjs',
     'gateway/scripts/patch-channel-body-limit.mjs',
     'gateway/web/console.html', 'gateway/web/console.css', 'gateway/web/console.mjs',
+    'gateway/web/brand/chatgpt.png',
     'launch-desktop.cmd', 'gateway/launch-desktop.cmd',
     'launcher/TurnModelFreeLauncher.cs', 'launcher/app.ico',
     'scripts/build-launcher.ps1', 'scripts/install-shortcut.ps1', 'scripts/make-icon.py',
@@ -74,12 +77,15 @@ def source_paths():
 
 
 def zip_package(flavor: str, version: str, files, vendor_dir: Path | None,
-                vendor_archive: Path | None, launcher: Path | None):
+                vendor_archive: Path | None, launcher: Path | None,
+                codex_tls: Path | None = None):
     label = f'turn-model-free-{flavor}-v{version}'
     target = DIST / f'{label}.zip'
     with zipfile.ZipFile(target, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=7) as out:
         for rel in files:
             out.write(ROOT / rel, f'{label}/{rel}')
+        if codex_tls is not None and codex_tls.is_file():
+            out.write(codex_tls, f'{label}/gateway/codex_tls.pyd')
         if flavor == 'desktop':
             # 免控制台启动器放在包根：与 gateway\ 同级，双击即开，
             # 也正好是 install-shortcut.ps1 期待的落点。
@@ -108,15 +114,19 @@ def zip_package(flavor: str, version: str, files, vendor_dir: Path | None,
         assert not any('/.gateway-api-key' in name or '/accounts.json' in name
                        or '/.gateway-auth/' in name or '/.pack/' in name
                        for name in entries)
+        if codex_tls is not None and codex_tls.is_file():
+            assert f'{label}/gateway/codex_tls.pyd' in entries
         if flavor == 'desktop':
             assert f'{label}/gateway/.vendor/fastapi/__init__.py' in entries
+            assert f'{label}/gateway/.vendor/websockets/__init__.py' in entries
             if launcher is not None:
                 assert f'{label}/TurnModelFree.exe' in entries
     digest = hashlib.sha256(target.read_bytes()).hexdigest()
     (DIST / f'{label}.sha256.txt').write_text(f'{digest}  {target.name}\n', encoding='ascii')
     print(json.dumps({'file': str(target), 'bytes': target.stat().st_size,
                       'sha256': digest, 'files': len(entries),
-                      'launcher': f'{label}/TurnModelFree.exe' if launcher else None},
+                      'launcher': f'{label}/TurnModelFree.exe' if launcher else None,
+                      'codex_tls': f'{label}/gateway/codex_tls.pyd' if (codex_tls and codex_tls.is_file()) else None},
                      ensure_ascii=False))
 
 
@@ -124,12 +134,16 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--vendor-dir', type=Path)
     parser.add_argument('--vendor-archive', type=Path)
+    parser.add_argument('--codex-tls', type=Path,
+                        default=ROOT / 'gateway' / 'codex_tls.pyd',
+                        help='可选：随发布包打包的原生 codex_tls.pyd 扩展路径')
     parser.add_argument('--no-launcher', action='store_true',
                         help='不编免控制台启动器（默认会编；编不出来时打包照常完成）')
     args = parser.parse_args()
     version = json.loads((ROOT / 'package.json').read_text(encoding='utf-8'))['version']
     files = source_paths()
     DIST.mkdir(exist_ok=True)
+    codex_tls = args.codex_tls if (args.codex_tls and args.codex_tls.is_file()) else None
 
     launcher: Path | None = None
     staged = Path(tempfile.mkdtemp(prefix='tmf-launcher-'))
@@ -144,7 +158,7 @@ def main():
                 launcher = candidate
         for flavor in ('desktop', 'web'):
             zip_package(flavor, version, files, args.vendor_dir, args.vendor_archive,
-                        launcher if flavor == 'desktop' else None)
+                        launcher if flavor == 'desktop' else None, codex_tls=codex_tls)
     finally:
         shutil.rmtree(staged, ignore_errors=True)
 

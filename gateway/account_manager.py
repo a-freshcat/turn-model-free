@@ -287,6 +287,23 @@ class AccountManager:
                         result = await attempt(lease, current)
                 except (UpstreamFailure, TimeoutError) as exc:
                     last_failure = exc if isinstance(exc, UpstreamFailure) else UpstreamFailure(timeout_reason)
+                    # A connection can fail before the upstream has processed
+                    # anything. Give that same lease one immediate transport
+                    # retry before putting it into cooldown. This keeps a
+                    # single-account pool usable during a transient socket
+                    # reset while preserving cooldown accounting when both
+                    # attempts fail.
+                    if (isinstance(last_failure, UpstreamFailure)
+                            and last_failure.reason in {"antigravity_transport", "gemini_transport", "chatgpt_transport"}):
+                        try:
+                            with anyio.fail_after(timeout_seconds if timeout_seconds is not None
+                                                  else self.settings.first_output_timeout_seconds):
+                                result = await attempt(lease, current)
+                        except (UpstreamFailure, TimeoutError):
+                            pass
+                        else:
+                            lifetime.push_async_callback(current.pop_all().aclose)
+                            return result
                     await lease.fail(last_failure)
                     guard = getattr(self, 'protection', None)
                     if guard is not None:

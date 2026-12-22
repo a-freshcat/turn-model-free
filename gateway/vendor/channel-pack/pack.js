@@ -33379,26 +33379,34 @@ var CodeArtsAdapter = class extends LlmAdapter {
     };
   }
   async *stream(options) {
-    let credential = await this.options.resolveCredential();
+    let credential = await this.options.resolveCredential(options.model);
+    let currentAccountId = "";
+    const identifyAccount = async (cred) => {
+      if (!this.options.accountPool || !cred?.access_key_id) return "";
+      try {
+        return await this.options.accountPool.findAccountIdByCredential(
+          "codearts",
+          cred.access_key_id
+        );
+      } catch (error) {
+        console.warn("[codearts] \u8D26\u53F7\u5339\u914D\u5931\u8D25\uFF08\u4E0D\u5F71\u54CD\u672C\u6B21\u8BF7\u6C42\uFF09:", error);
+        return "";
+      }
+    };
+    currentAccountId = await identifyAccount(credential);
     if (credential === void 0 || Date.parse(credential.expires_at) <= Date.now()) {
-      await this.options.refresh();
-      credential = await this.options.resolveCredential();
+      const refreshed = await this.options.refresh(currentAccountId || void 0, {
+        failedCredential: credential
+      });
+      credential = refreshed ?? (currentAccountId && this.options.accountPool
+        ? await this.options.accountPool.resolveCredentialForAccount(currentAccountId)
+        : await this.options.resolveCredential(options.model));
+      if (!currentAccountId) currentAccountId = await identifyAccount(credential);
     }
     if (credential === void 0 || !credential.access_key_id || !credential.secret_access_key || !credential.security_token) {
       throw new LlmError2("codearts: no usable credential; log in first", "MISSING_CREDENTIAL");
     }
-    let currentAccountId = "";
-    if (this.options.accountPool && credential?.access_key_id) {
-      try {
-        currentAccountId = await this.options.accountPool.findAccountIdByCredential(
-          "codearts",
-          credential.access_key_id
-        );
-      } catch (error) {
-        console.warn("[codearts] \u8D26\u53F7\u5339\u914D\u5931\u8D25\uFF08\u4E0D\u5F71\u54CD\u672C\u6B21\u8BF7\u6C42\uFF09:", error);
-      }
-      if (currentAccountId) reportLedgerAccount(PROVIDER, currentAccountId);
-    }
+    if (currentAccountId) reportLedgerAccount(PROVIDER, currentAccountId);
     const messages = serializeMessages(options.messages);
     if (options.system !== void 0 && options.system.length > 0) {
       messages.unshift({ role: "system", content: options.system });
@@ -33579,8 +33587,13 @@ var CodeArtsAdapter = class extends LlmAdapter {
         }
         if (isAuthError(response.status, errorText) && !authRefreshed) {
           authRefreshed = true;
-          await this.options.refresh();
-          credential = await this.options.resolveCredential();
+          const refreshed = await this.options.refresh(currentAccountId || void 0, {
+            force: true,
+            failedCredential: credential
+          });
+          credential = refreshed ?? (currentAccountId && this.options.accountPool
+            ? await this.options.accountPool.resolveCredentialForAccount(currentAccountId)
+            : await this.options.resolveCredential(options.model));
           if (credential === void 0 || !credential.access_key_id || !credential.secret_access_key || !credential.security_token) {
             throw new LlmError2("codearts: credential missing after refresh; log in again", "MISSING_CREDENTIAL");
           }
@@ -44254,13 +44267,16 @@ var CodeArtsAuth = class extends Service {
    * @param pool 账号池；提供时把新 `expiresAt` / `refreshable` 写回。
    * @param accountId 账号 id，调用方已知时显式传入（反查会跳过已停用账号）。
    */
-  async refreshAccountCredential(refName, pool, accountId) {
-    await this.queueFor(refName).run(async () => {
+  async refreshAccountCredential(refName, pool, accountId, options = {}) {
+    const force = options?.force === true;
+    const failedCredential = options?.failedCredential;
+    return await this.queueFor(refName).run(async () => {
       const ref = credentialRef2(refName);
+      await this.ctx.credentials.syncFromDisk?.(false);
       const credential = await this.readCredential(refName);
       if (credential === void 0) throw new Error("\u51ED\u636E\u672A\u914D\u7F6E");
       if (!isCodeArtsRefreshable(credential)) throw new Error("\u65E0 refresh_token\uFF0C\u8BF7\u91CD\u65B0\u767B\u5F55");
-      if (!shouldRefreshNow(CODEARTS_EXPIRY_ACCESSORS.expiresAtOf(credential))) {
+      if (failedCredential !== void 0 && !this.sameCredential(credential, failedCredential) && !shouldRefreshNow(CODEARTS_EXPIRY_ACCESSORS.expiresAtOf(credential))) {
         await syncAccountExpiry({
           pool,
           provider: "codearts",
@@ -44270,9 +44286,45 @@ var CodeArtsAuth = class extends Service {
           tag: "[codearts]",
           warn: (message2) => this.ctx.logger?.warn?.(message2)
         });
-        return;
+        return credential;
       }
-      const refreshed = await this.refreshCredential(credential);
+      if (!force && !shouldRefreshNow(CODEARTS_EXPIRY_ACCESSORS.expiresAtOf(credential))) {
+        await syncAccountExpiry({
+          pool,
+          provider: "codearts",
+          credential,
+          accessors: CODEARTS_EXPIRY_ACCESSORS,
+          accountId,
+          tag: "[codearts]",
+          warn: (message2) => this.ctx.logger?.warn?.(message2)
+        });
+        return credential;
+      }
+      let refreshed;
+      try {
+        refreshed = await this.refreshCredential(credential);
+      } catch (error) {
+        if (error instanceof RefreshTokenExpiredError) {
+          await this.ctx.credentials.syncFromDisk?.(true);
+          const latest = await this.readCredential(refName).catch(() => void 0);
+          if (latest !== void 0 && isCodeArtsRefreshable(latest) && latest.refresh_token !== credential.refresh_token) {
+            this.ctx.logger?.info?.(
+              `[codearts] \u8D26\u53F7 ${accountId ?? refName} \u7EED\u671F\u88AB\u62D2\u4F46\u78C1\u76D8\u51ED\u636E\u5DF2\u88AB\u4ED6\u5904\u66F4\u65B0\uFF0C\u6539\u7528\u6700\u65B0\u51ED\u636E`
+            );
+            await syncAccountExpiry({
+              pool,
+              provider: "codearts",
+              credential: latest,
+              accessors: CODEARTS_EXPIRY_ACCESSORS,
+              accountId,
+              tag: "[codearts]",
+              warn: (message2) => this.ctx.logger?.warn?.(message2)
+            });
+            return latest;
+          }
+        }
+        throw error;
+      }
       await this.ctx.credentials.set(ref, JSON.stringify(refreshed));
       await syncAccountExpiry({
         pool,
@@ -44283,6 +44335,7 @@ var CodeArtsAuth = class extends Service {
         tag: "[codearts]",
         warn: (message2) => this.ctx.logger?.warn?.(message2)
       });
+      return refreshed;
     });
   }
   /**
@@ -44396,6 +44449,7 @@ var CodeArtsAuth = class extends Service {
       } catch (error) {
         if (error instanceof RefreshTokenExpiredError) {
           const detail = error instanceof Error ? error.message : String(error);
+          await this.ctx.credentials.syncFromDisk?.(true);
           const latest = await this.readCredential(entry.credentialRef).catch(() => void 0);
           if (latest !== void 0 && isCodeArtsRefreshable(latest) && credential !== void 0 && latest.refresh_token !== credential.refresh_token) {
             this.ctx.logger?.info?.(
@@ -62081,7 +62135,9 @@ function registerChannelPackEndpoints(ctx, pool, codearts, buddy, workbuddy, lob
           if (!entry) throw new Error(`Account ${req.accountId} not found`);
           switch (entry.provider) {
             case "codearts":
-              await codearts.refreshAccountCredential(entry.credentialRef, pool, entry.id);
+              await codearts.refreshAccountCredential(entry.credentialRef, pool, entry.id, {
+                force: req.force === true
+              });
               break;
             case "buddy":
               await buddy.refreshAccountCredential(entry.credentialRef, pool, entry.id);
@@ -69088,16 +69144,24 @@ function apply(ctx, config = {}) {
   });
   const codearts = registerCodeArtsLlm(ctx, {
     credentialRef: credentialRef16(CODEARTS_CREDENTIAL_REF),
-    resolveCredential: async () => {
-      const available2 = await pool.getAvailableAccount("codearts", "");
+    resolveCredential: async (modelId) => {
+      const available2 = await pool.getAvailableAccount("codearts", modelId ?? "");
       return available2?.credential;
     },
-    // 续期按**账号池里的具体账号**走：`refreshAccountCredential` 读写的是
-    // `CODEARTS_ACCOUNT_XXX`，而旧的 `service.refresh()` 读写的是已废弃的
-    // 单凭据 ref —— 那会刷到另一个（不存在的）凭据上。
-    refresh: async () => {
+    // 续期按**当前实际命中的账号**走：避免 1 号账号限流切到 2 号账号后，
+    // 401 续期却去刷新 1 号账号导致 2 号账号持续报过期。
+    refresh: async (accountId, opts) => {
+      const entry = accountId === void 0
+        ? void 0
+        : pool.listAccountsByProvider("codearts").find((account) => account.id === accountId);
+      if (entry) {
+        return await service.refreshAccountCredential(entry.credentialRef, pool, entry.id, opts);
+      }
       const available2 = await pool.getAvailableAccount("codearts", "");
-      if (available2) await service.refreshAccountCredential(available2.entry.credentialRef, pool, available2.entry.id);
+      if (available2) {
+        return await service.refreshAccountCredential(available2.entry.credentialRef, pool, available2.entry.id, opts);
+      }
+      return void 0;
     },
     fetchRemoteModels: () => service.refreshModels(pool),
     accountPool: pool

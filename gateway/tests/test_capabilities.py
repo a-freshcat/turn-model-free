@@ -17,12 +17,13 @@ from pathlib import Path
 import httpx
 
 from account_manager import AccountManager
+from bridge_client import BridgeError
 from config import Settings
 from demo_upstream import transport_for
 from main import app
 from upstream_client import UpstreamClient
-from web_api import (CHANNELS, LOCAL_CHANNELS, _PLUGIN_CLAIM, _PLUGIN_CREDIT_STATUS,
-                     WebManager, channel_capabilities)
+from web_api import (CHANNELS, _PLUGIN_CLAIM, _PLUGIN_CREDIT_STATUS, WebManager,
+                     channel_capabilities)
 from test_gateway import completion
 
 
@@ -65,31 +66,14 @@ class CapabilityTests(unittest.IsolatedAsyncioTestCase):
             caps = row["capabilities"]
             # 没有后台签到引擎：自动签到是插件的调度，不在本机网关里。
             self.assertFalse(caps["checkin"], channel)
-            # 余额能力分三类，不能一刀切：
-            #   - 插件渠道（plugin=True）：pack.js 有 credits.balances 分支；
-            #   - antigravity（本机 OAuth）：读 .gateway-auth 的配额目录；
-            #   - gemini_api（本机 API Key）：官方按 RPM/TPM 限流，**没有**可读
-            #     的剩余额度。声明 True 会让页面为它画一条永远「无读数」的进度条，
-            #     那是替上游编造一个它并不提供的数字。
-            if channel == "gemini_api":
-                self.assertFalse(caps["balances"], channel)
-                self.assertEqual(caps["login"], "key", channel)
-                self.assertFalse(caps["plugin"], channel)
-                # 刷新是真的：重拉官方模型目录 + 顺带验密钥。
-                self.assertTrue(caps["refresh"], channel)
-            else:
-                self.assertTrue(caps["balances"], channel)
-                self.assertTrue(caps["refresh"], channel)
+            # 12 家的余额由插件查询（token 在 ~/.dsh/.credentials.yaml），
+            # antigravity 则读本机 OAuth 目录。两侧都有余额能力。
+            self.assertTrue(caps["balances"], channel)
+            self.assertTrue(caps["refresh"], channel)
             # 领取与签到状态必须以 pack.js 的分支清单为准，不能凭印象声明：
             # 声明了但那边没实现，按钮点下去就是一句「操作失败」。
-            if channel in LOCAL_CHANNELS:
-                self.assertFalse(caps["claim"], channel)
-                self.assertFalse(caps["creditStatus"], channel)
-                self.assertFalse(caps["plugin"], channel)
-            else:
-                self.assertEqual(caps["claim"], channel in _PLUGIN_CLAIM, channel)
-                self.assertEqual(caps["creditStatus"], channel in _PLUGIN_CREDIT_STATUS, channel)
-                self.assertTrue(caps["plugin"], f"{channel} 是插件渠道，必须标成 plugin")
+            self.assertEqual(caps["claim"], channel in _PLUGIN_CLAIM, channel)
+            self.assertEqual(caps["creditStatus"], channel in _PLUGIN_CREDIT_STATUS, channel)
 
     async def test_capabilities_are_consistent_with_the_actual_rpc_behaviour(self):
         """申报为 False 的能力，对应 RPC 必须真的拒绝。"""
@@ -140,6 +124,51 @@ class CapabilityTests(unittest.IsolatedAsyncioTestCase):
         response = await self.rpc("credits.balances", {"provider": "buddy"})
         self.assertEqual(response.status_code, 200)
         self.assertIn("credits.balances", [m for m, _ in seen])
+
+    async def test_qoder_checkin_status_asks_the_bridge_not_credits_status(self):
+        """Qoder 的签到状态必须走桥接的 `qoder.checkinStatus`。
+
+        为什么不能复用 `credits.status`：pack.js 对 Qoder 走默认
+        `fetchCheckinStatus`，打的是 `/v2/billing/meter/checkin-activity-status`
+        （Buddy 系端点）。Qoder 上那是 404，于是每个账号都回 `status: null`，
+        页面永远显示「未知」——签到到底可不可领，用户看不到。
+
+        Qoder 的真实判据是 `campaigns` 里有没有 `CLAIM_BENEFIT`。这条测试锁住
+        「网关调的是哪个桥接方法」，因为两个方法名都合理，改错了不会有任何报错，
+        只会静默退回「未知」。
+        """
+        seen = []
+
+        async def fake_call(method, payload=None, *, attempts=5):
+            seen.append((method, payload))
+            if method == "account.list":
+                return {"accounts": [{"id": "qodercn-x", "credentialRef": "QODERCN_ACCOUNT_X"}]}
+            if method == "qoder.checkinStatus":
+                return {"accounts": [{"accountId": "qodercn-x", "status": {
+                    "active": False, "todayCheckedIn": False, "actionRequired": True,
+                    "note": "上游未向该账号下发领取活动。"}}]}
+            raise AssertionError(f"unexpected bridge call: {method}")
+
+        self.web.bridge.call = fake_call
+        response = await self.rpc("credits.status", {"provider": "qodercn"})
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("qoder.checkinStatus", [m for m, _ in seen])
+        self.assertNotIn("credits.status", [m for m, _ in seen])
+        row = response.json()["value"]["accounts"][0]
+        self.assertEqual(row["accountId"], "qodercn-x")
+        # 原因必须透到接口上：没有它页面只能显示「不可领」而说不出为什么。
+        self.assertTrue(row["status"]["actionRequired"])
+        self.assertIn("下发", row["status"]["note"])
+
+    async def test_qoder_checkin_status_degrades_to_empty_on_bridge_failure(self):
+        """桥接挂了只应让签到态变成「未知」，不该让整次刷新失败。"""
+        async def fake_call(method, payload=None, *, attempts=5):
+            raise BridgeError("bridge down")
+
+        self.web.bridge.call = fake_call
+        response = await self.rpc("credits.status", {"provider": "qoder"})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["value"]["accounts"], [])
 
     async def test_clear_dead_names_the_real_reason(self):
         response = await self.rpc("model.clearDead", {"provider": "buddy", "modelId": "chat"})

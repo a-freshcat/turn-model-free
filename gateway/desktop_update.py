@@ -39,7 +39,7 @@ def program_path(relative):
     if not relative.parts:
         return False
     if len(relative.parts) == 1:
-        return relative.suffix == ".py" or relative.name in {
+        return relative.suffix in {".py", ".pyd"} or relative.name in {
             "antigravity_defaults.json", "requirements.lock", "requirements.txt",
             "launch-desktop.cmd", "launch-web.cmd", "run.ps1", "NOTICE.md",
         }
