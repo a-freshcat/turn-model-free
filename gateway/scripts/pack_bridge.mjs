@@ -27,6 +27,7 @@ import readline from 'node:readline'
 import { spawn } from 'node:child_process'
 import { dshRequire, findDshModules } from './dsh_modules.mjs'
 import { wrapFreshCredentials } from './credential_sync.mjs'
+import { createPureJsAttachmentStore, patchResilientAttachments } from './attachment_fallback.mjs'
 
 // 插件装在用户目录下。默认路径由 DSH_HOME 推出，不写死任何人的绝对路径。
 const DEFAULT_PACK_HOME = path.join(
@@ -255,10 +256,21 @@ try {
     await new Promise(resolve => setTimeout(resolve, 25))
   }
   if (typeof attachments?.saveImage !== 'function') throw new Error('attachments service did not start')
+  patchResilientAttachments(attachments, {
+    dshHome: ATTACHMENTS_HOME,
+    warn: (msg) => pushLog('warn', msg),
+  })
   attachmentsReady = path.join(ATTACHMENTS_HOME, 'attachments', 'v1')
 } catch (error) {
   attachmentsReady = `unavailable: ${String(error?.message ?? error)}`
-  pushLog('warn', `attachments unavailable, image input will be rejected: ${attachmentsReady}`)
+  pushLog('warn', `attachments unavailable, using pure-JS fallback: ${attachmentsReady}`)
+  try {
+    if (typeof ctx.get('attachments')?.saveImage !== 'function') {
+      ctx.reflect.provide('attachments', createPureJsAttachmentStore(ATTACHMENTS_HOME))
+    }
+  } catch {
+    // 保留现有状态，不影响账号管理。
+  }
 }
 
 // ── 绝不让桥抢走 DSH 的 openai-gateway 端口 ──

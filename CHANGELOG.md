@@ -1,5 +1,12 @@
 # 版本变更
 
+## v1.7.2 — 2026-12-24
+
+### 修复插件渠道带图对话 `Cannot find module 'sharp'` 与 DSH `app.asar` 兼容问题
+
+- 修复 `bridge_client.py` 启动备用插件网关（`pack_gateway.mjs`，18326 端口）时漏用 Electron `ELECTRON_RUN_AS_NODE=1` 运行时的问题：抽出 `_resolve_runtime_executable()` 供登录桥与备用网关共用，当 DSH 以 `app.asar` 打包布局运行时，备用网关可直接读取 `app.asar` 内宿主依赖与 ABI 匹配的原生 `sharp`。
+- 新增 `gateway/scripts/attachment_fallback.mjs` 并接入 `pack_gateway.mjs` 与 `pack_bridge.mjs`：优先使用宿主 `@deepseek-ai/dsh-attachment-local` 原生 `sharp` 归一化；当运行途中因 DSH 更新移除旧目录、或纯 Node 环境缺少/无法加载 `sharp`（`Cannot find module 'sharp'` / `ERR_DLOPEN_FAILED`）时，自动无缝降级为纯 JS 图片头解析（PNG / JPEG / GIF / WebP）+ `sha256` 内容寻址存储，确保 WorkBuddy 等插件模型带图请求稳定可用。
+
 ## v1.7.1 — 2026-12-23
 
 ### 修复华为 CodeArts 并发续期假阳性 `STS5.1806`

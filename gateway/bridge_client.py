@@ -270,6 +270,40 @@ class PackBridge:
         async with self._lock:
             return await self._start_locked()
 
+    async def _resolve_runtime_executable(self, env: dict[str, str]) -> str:
+        """DSH 依赖打包在 app.asar 内时，统一发现并以 ELECTRON_RUN_AS_NODE=1 启动。
+
+        pack_bridge.mjs 与 pack_gateway.mjs 必须共用同一条运行时探测：原先只有桥进程
+        启用了 Electron，备用网关（18326）仍硬编码系统 node，导致 DSH 更新为 app.asar
+        布局后备用网关找不到宿主依赖或 native sharp。
+        """
+        if self._discover_electron and not env.get("DSH_NODE_MODULES") and self._electron is None:
+            resolver = (self.loader.parent / "dsh_modules.mjs").resolve().as_uri()
+            try:
+                discovery = await asyncio.create_subprocess_exec(
+                    self.node, "--input-type=module", "-e",
+                    f"import {{findDshElectron}} from {json.dumps(resolver)}; "
+                    "process.stdout.write(findDshElectron())",
+                    stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+                    env=env, **_hidden_child_kwargs(),
+                )
+                stdout, _ = await discovery.communicate()
+            except PermissionError as exc:
+                if getattr(exc, "winerror", None) != 5:
+                    raise
+                discovery = subprocess.Popen(
+                    [self.node, "--input-type=module", "-e",
+                     f"import {{findDshElectron}} from {json.dumps(resolver)}; "
+                     "process.stdout.write(findDshElectron())"],
+                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                    env=env, **_hidden_child_kwargs())
+                stdout, _ = await asyncio.to_thread(discovery.communicate)
+            self._electron = os.fsdecode(stdout) if discovery.returncode == 0 else ""
+        if self._electron:
+            env["ELECTRON_RUN_AS_NODE"] = "1"
+            return self._electron
+        return self.node
+
     async def _start_locked(self) -> dict:
         if self._ready is not None and self._process is not None and self._process.returncode is None:
             return self._ready
@@ -313,31 +347,7 @@ class PackBridge:
         # 直接给 `C:\...` 会被当成协议名 'c:' 而报 ERR_UNSUPPORTED_ESM_URL_SCHEME。
         loader_url = Path(self.loader).resolve().as_uri()
         try:
-            if self._discover_electron and not env.get("DSH_NODE_MODULES") and self._electron is None:
-                resolver = (self.loader.parent / "dsh_modules.mjs").resolve().as_uri()
-                try:
-                    discovery = await asyncio.create_subprocess_exec(
-                        self.node, "--input-type=module", "-e",
-                        f"import {{findDshElectron}} from {json.dumps(resolver)}; "
-                        "process.stdout.write(findDshElectron())",
-                        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
-                        env=env, **_hidden_child_kwargs(),
-                    )
-                    stdout, _ = await discovery.communicate()
-                except PermissionError as exc:
-                    if getattr(exc, "winerror", None) != 5:
-                        raise
-                    discovery = subprocess.Popen(
-                        [self.node, "--input-type=module", "-e",
-                         f"import {{findDshElectron}} from {json.dumps(resolver)}; "
-                         "process.stdout.write(findDshElectron())"],
-                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                        env=env, **_hidden_child_kwargs())
-                    stdout, _ = await asyncio.to_thread(discovery.communicate)
-                self._electron = os.fsdecode(stdout) if discovery.returncode == 0 else ""
-            executable = self._electron or self.node
-            if self._electron:
-                env["ELECTRON_RUN_AS_NODE"] = "1"
+            executable = await self._resolve_runtime_executable(env)
             try:
                 process = await asyncio.create_subprocess_exec(
                     executable, "--import", loader_url, str(self.script),
@@ -496,19 +506,20 @@ class PackBridge:
                 env["DSH_NODE_MODULES"] = self.dsh_modules
             else:
                 env.pop("DSH_NODE_MODULES", None)
+            executable = await self._resolve_runtime_executable(env)
             # Keep stderr attached so a failed gateway reports its real cause.
             # Some managed Windows images reject asyncio's overlapped pipe
             # creation.  Fall back to ordinary anonymous pipes in that case.
             try:
                 process = await asyncio.create_subprocess_exec(
-                    self.node, "--import", loader, script,
+                    executable, "--import", loader, script,
                     cwd=str(ROOT), env=env, stdout=asyncio.subprocess.DEVNULL,
                     stderr=asyncio.subprocess.PIPE, **_hidden_child_kwargs())
             except PermissionError as exc:
                 if getattr(exc, "winerror", None) != 5:
                     raise
                 process = _SyncProcess(subprocess.Popen(
-                    [self.node, "--import", loader, script],
+                    [executable, "--import", loader, script],
                     cwd=str(ROOT), env=env, stdout=subprocess.DEVNULL,
                     stderr=subprocess.PIPE, **_hidden_child_kwargs()))
             self._gateway_process = process

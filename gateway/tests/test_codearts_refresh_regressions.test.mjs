@@ -234,3 +234,80 @@ test('openRaccoonClaim uses persistent per-account profile, proxy bypass, office
   assert.ok(visibleBlock.includes('--proxy-bypass-list='))
   assert.ok(!visibleBlock.slice(0, 400).includes('--remote-debugging-port'))
 })
+
+test('resilient attachments fall back seamlessly when native sharp is missing, and bridge_client launches pack_gateway via Electron', async () => {
+  const {
+    parseImageHeader,
+    isSharpUnavailableError,
+    patchResilientAttachments,
+  } = await import('../scripts/attachment_fallback.mjs')
+
+  // Minimal 1x1 PNG (67 bytes)
+  const png1x1 = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+    'base64',
+  )
+  assert.deepEqual(parseImageHeader(png1x1), { mediaType: 'image/png', width: 1, height: 1 })
+
+  // Minimal GIF89a (3x4)
+  const gif = Buffer.from([0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0x03, 0x00, 0x04, 0x00])
+  assert.deepEqual(parseImageHeader(gif), { mediaType: 'image/gif', width: 3, height: 4 })
+
+  // Minimal JPEG with SOF0 (width=16, height=9)
+  const jpg = Buffer.from([0xff, 0xd8, 0xff, 0xc0, 0x00, 0x0b, 0x08, 0x00, 0x09, 0x00, 0x10, 0x01, 0x01, 0x11, 0x00, 0xff, 0xd9])
+  assert.deepEqual(parseImageHeader(jpg), { mediaType: 'image/jpeg', width: 16, height: 9 })
+
+  const sharpErr = new Error("Cannot find module 'sharp'\nRequire stack:\n- D:\\ai_ds\\resources\\app\\dsh\\node_modules\\@deepseek-ai\\dsh-attachment-local\\lib\\index.js")
+  sharpErr.code = 'MODULE_NOT_FOUND'
+  assert.equal(isSharpUnavailableError(sharpErr), true)
+  assert.equal(isSharpUnavailableError(new Error('Image is empty.')), false)
+
+  const tempHome = mkdtempSync(path.join(tmpdir(), 'tmf-att-'))
+  try {
+    const warnings = []
+    const brokenNative = {
+      async saveImage() { throw sharpErr },
+      async readImage() { throw sharpErr },
+      async readImageRequest() { throw sharpErr },
+    }
+    const store = patchResilientAttachments(brokenNative, {
+      dshHome: tempHome,
+      warn: (msg) => warnings.push(msg),
+    })
+
+    const ref = await store.saveImage({ data: png1x1, mediaType: 'image/png', name: 'shot.png' })
+    assert.match(ref.attachmentId, /^sha256:[a-f0-9]{64}$/)
+    assert.equal(ref.mediaType, 'image/png')
+    assert.equal(ref.width, 1)
+    assert.equal(ref.height, 1)
+    assert.equal(ref.bytes, png1x1.length)
+    assert.equal(warnings.length, 1)
+
+    const loaded = await store.readImage(ref)
+    assert.equal(Buffer.compare(Buffer.from(loaded.data), png1x1), 0)
+
+    const reqImg = await store.readImageRequest(ref, { maxPixels: 640000 })
+    assert.equal(reqImg.mediaType, 'image/png')
+    assert.equal(Buffer.compare(Buffer.from(reqImg.data), png1x1), 0)
+
+    // Non-sharp validation errors from native must still surface (never silently swallowed)
+    const strictNative = {
+      async saveImage() { throw new Error('Image is empty.') },
+      async readImage() { throw new Error('not called') },
+    }
+    const strictStore = patchResilientAttachments(strictNative, { dshHome: tempHome })
+    await assert.rejects(() => strictStore.saveImage({ data: new Uint8Array(0), mediaType: 'image/png' }), /Image is empty/)
+  } finally {
+    rmSync(tempHome, { recursive: true, force: true })
+  }
+
+  // Contract checks: pack_gateway, pack_bridge, and bridge_client wiring
+  const gwSrc = readFileSync(new URL('../scripts/pack_gateway.mjs', import.meta.url), 'utf8')
+  const bridgeSrc = readFileSync(new URL('../scripts/pack_bridge.mjs', import.meta.url), 'utf8')
+  const pyBridgeSrc = readFileSync(new URL('../bridge_client.py', import.meta.url), 'utf8')
+  assert.match(gwSrc, /patchResilientAttachments\(attachments/)
+  assert.match(bridgeSrc, /patchResilientAttachments\(attachments/)
+  assert.match(pyBridgeSrc, /async def _resolve_runtime_executable/)
+  const gwBlock = pyBridgeSrc.slice(pyBridgeSrc.indexOf('async def _ensure_gateway_locked'))
+  assert.match(gwBlock, /executable = await self\._resolve_runtime_executable\(env\)/)
+})

@@ -29,7 +29,7 @@ REQUIRED = {
     'gateway/main.py', 'gateway/launch_desktop.py', 'gateway/plugin_gateway.py',
     'gateway/chatgpt_auth.py', 'gateway/chatgpt_driver.py', 'gateway/startup_guard.py',
     'gateway/scripts/pack_bridge.mjs', 'gateway/scripts/pack_gateway.mjs',
-    'gateway/scripts/credential_sync.mjs',
+    'gateway/scripts/credential_sync.mjs', 'gateway/scripts/attachment_fallback.mjs',
     'gateway/scripts/patch-raccoon-cooldown.mjs',
     'gateway/scripts/patch-channel-body-limit.mjs',
     'gateway/web/console.html', 'gateway/web/console.css', 'gateway/web/console.mjs',

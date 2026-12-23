@@ -17,6 +17,7 @@ import { homedir } from 'node:os'
 import path from 'node:path'
 import { dshRequire, findDshModules } from './dsh_modules.mjs'
 import { wrapFreshCredentials } from './credential_sync.mjs'
+import { createPureJsAttachmentStore, patchResilientAttachments } from './attachment_fallback.mjs'
 
 const DEFAULT_PACK_HOME = path.join(
   homedir(), '.dsh', 'profiles', 'desktop', 'node_modules', 'dsh-our-free-model')
@@ -162,13 +163,35 @@ async function main() {
   }
 
   // 附件服务：不收图就不影响对话，但缺了会让带图请求一律 400。
+  // 包装原生 dsh-attachment-local：正常优先走原生 sharp 归一化，一旦 sharp 缺失或
+  // 运行途中 DSH 更新移除了原目录，自动降级为纯 JS 图片存储，避免 400 Cannot find module 'sharp'。
+  const dshHome = process.env.DSH_HOME || path.join(homedir(), '.dsh')
   try {
     const attachmentLocal = await load('@deepseek-ai/dsh-attachment-local')
-    ctx.plugin(attachmentLocal.default, {
-      dshHome: process.env.DSH_HOME || path.join(homedir(), '.dsh'),
-    })
-  } catch {
-    // 可选增强：没有附件服务只会让图片请求失败，对话本身照常。
+    ctx.plugin(attachmentLocal.default, { dshHome })
+    let attachments
+    for (let i = 0; i < 120; i += 1) {
+      attachments = ctx.get('attachments')
+      if (typeof attachments?.saveImage === 'function') break
+      await new Promise((resolve) => setTimeout(resolve, 25))
+    }
+    if (typeof attachments?.saveImage === 'function') {
+      patchResilientAttachments(attachments, {
+        dshHome,
+        warn: (msg) => ctx.logger.warn(msg),
+      })
+    } else {
+      ctx.reflect.provide('attachments', createPureJsAttachmentStore(dshHome))
+    }
+  } catch (error) {
+    ctx.logger.warn(`attachments fallback enabled: ${String(error?.message ?? error)}`)
+    try {
+      if (typeof ctx.get('attachments')?.saveImage !== 'function') {
+        ctx.reflect.provide('attachments', createPureJsAttachmentStore(dshHome))
+      }
+    } catch {
+      // 兜底注册失败不影响纯文本对话。
+    }
   }
 
   if (!existsSync(PACK)) fail(`找不到 pack.js：${PACK}`)
