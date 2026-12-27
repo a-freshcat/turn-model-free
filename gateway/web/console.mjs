@@ -257,8 +257,25 @@ function poolSummary(models, poolId) {
   return { known: known.length, total: rows.length, remaining: lowest, resetAt, resetRaw }
 }
 
+// CodeArts 的 balance.total 是剩余积分，packages 中的「总积分包」
+// 已经包含基础包、赠送包等。耗尽时插件可能只返回 total: 0 和空数组。
+function codeArtsSummary(balance) {
+  const packages = Array.isArray(balance?.packages) ? balance.packages : []
+  const aggregate = packages.find(p => p?.name === '总积分包')
+  const items = aggregate ? [aggregate] : packages
+  const remaining = items.length && items.every(p => Number.isFinite(p?.remaining))
+    ? items.reduce((sum, p) => sum + p.remaining, 0)
+    : Number.isFinite(balance?.total) ? balance.total : null
+  if (remaining === null) return null
+  const total = items.length && items.every(p => Number.isFinite(p?.total) && p.total > 0)
+    ? items.reduce((sum, p) => sum + p.total, 0) : null
+  const pct = total === null ? null : Math.max(0, Math.min(100, remaining / total * 100))
+  return { remaining, total, pct, unit: '积分' }
+}
+
 /** 插件账号的积分包读数：把 `balance.packages` 折算成剩余比例与最早过期时刻。 */
 function creditSummary(account) {
+  if (account.provider === 'codearts') return codeArtsSummary(account.balance)
   const packages = Array.isArray(account.balance?.packages) ? account.balance.packages : []
   if (!packages.length) return null
   let total = 0
@@ -519,8 +536,11 @@ function renderRoster() {
       if (credit) {
         const cls = barClass(credit.pct)
         const width = credit.pct === null ? 0 : credit.pct
-        const amount = `${Math.round(credit.remaining)} / ${Math.round(credit.total)} ${credit.unit}`
-        lines.push(`<div class="pool" title="${esc(amount)} · ${credit.count} 个套餐">
+        const fmt = account.provider === 'codearts' ? n => Number(n.toFixed(2)) : Math.round
+        const amount = credit.total === null ? `${fmt(credit.remaining)} ${credit.unit}`
+          : `${fmt(credit.remaining)} / ${fmt(credit.total)} ${credit.unit}`
+        const hint = credit.count ? `${amount} · ${credit.count} 个套餐` : amount
+        lines.push(`<div class="pool" title="${esc(hint)}">
           <span class="pool-name">积分</span>
           <div class="${credit.pct === null ? 'track none' : 'track'}"><div class="fill ${cls}" style="width:${width}%"></div></div>
           <span class="pool-pct${credit.pct !== null && cls === 'low' ? ' low' : ''}">${credit.pct === null ? '未知' : fmtPct(credit.pct)}</span>
@@ -538,8 +558,14 @@ function renderRoster() {
         // 积分是真实上游读数，必须说清它是几点的：5 分钟内可能是沿用上一轮的值。
         if (account.balanceAt) {
           lines.push(`<div class="pool note-line">
-            <span class="pool-name">读数</span>
+            <span class="pool-name">${account.balanceStale ? '上次读数' : '读数'}</span>
             <span class="note-text muted">${esc(clockText(account.balanceAt))}</span>
+          </div>`)
+        }
+        if (account.balanceStale) {
+          lines.push(`<div class="pool note-line">
+            <span class="pool-name">更新失败</span>
+            <span class="note-text bad" title="${esc(account.balanceError)}">${esc(account.balanceError)}</span>
           </div>`)
         }
         // 签到态单独一行：它是「今天能不能领」的判据，不是余额的一部分。
@@ -1316,6 +1342,7 @@ let lastColdAt = 0
 let lastCreditsAt = 0
 let lastHotAt = 0
 let loading = null
+let forcingCredits = false
 let hotTimer = null
 let coldTimer = null
 // 插件渠道的账号行（含积分与模型计数）。只在冷刷新时重建；热刷新只覆盖运行态，
@@ -1338,6 +1365,47 @@ function creditsDue(now) {
   // 而用户并没有要求「不显示」，只是不想被定时打上游。
   if (lastCreditsAt === 0) return true
   return creditsMode === 'auto' && now - lastCreditsAt >= CREDITS_MS
+}
+
+async function readProviderCredits(provider, accounts, previous, force) {
+  const codearts = provider === 'codearts'
+  const rows = new Map()
+  async function query(bypassCache) {
+    const payload = bypassCache ? { provider, force: true } : { provider }
+    let results
+    try {
+      const reply = await rpc('credits.balances', payload)
+      results = reply?.value?.accounts
+    } catch (error) {
+      if (!codearts) return
+      const status = error?.status
+      const reason = !status ? '积分查询连接中断'
+        : status >= 400 ? `积分查询失败（HTTP ${status}）` : '积分查询失败'
+      results = accounts.map(account => ({ accountId: account.id, error: reason }))
+    }
+    const at = Date.now()
+    for (const row of Array.isArray(results) ? results : []) {
+      if (!row?.accountId) continue
+      // 补查时保留已成功的读数；失败后再失败则以最新的原因为准。
+      if (codearts && codeArtsSummary(rows.get(row.accountId)?.balance) && !codeArtsSummary(row.balance)) continue
+      rows.set(row.accountId, { ...row, at })
+    }
+  }
+  await query(codearts && force)
+  if (codearts && creditsMode === 'auto' && !document.hidden) {
+    // 渠道缓存可能早于账号入池。仅在没有历史读数且本次缺行或网络瞬断时
+    // 补查一次。余额接口按渠道查询，有账号已限流时不能再整批请求。
+    const limited = [...rows.values()].some(row => /\b429\b|限流/.test(row.error || ''))
+    const needsRetry = accounts.some(account => {
+      if (!account?.id || account.pending || account.enabled === false) return false
+      const current = rows.get(account.id)
+      const cached = previous.get(account.id)
+      if (codeArtsSummary(current?.balance) || (cached?.provider === provider && codeArtsSummary(cached.balance))) return false
+      return !current?.error || /fetch failed|ECONNRESET|ETIMEDOUT|timeout|超时|连接中断|HTTP 50[234]\b/i.test(current.error)
+    })
+    if (!limited && needsRetry) await query(true)
+  }
+  return [provider, rows]
 }
 
 /** 把实时运行态叠到已有账号行上；不改动积分等冷数据。 */
@@ -1372,8 +1440,12 @@ function withRuntime(rows, stateById) {
  */
 async function load(options = {}) {
   const { cold = true, credits = 'auto' } = options
-  // 手动刷新与定时器撞在一起时只跑一轮：并发重入会让下游看到重复的积分查询。
-  if (loading) return loading
+  // 轻量心跳不能吞掉手动刷新。等当前读取结束，连点仍共用一次强制查询。
+  if (loading) {
+    if (credits === 'force' && !forcingCredits) return loading.then(() => load(options))
+    return loading
+  }
+  forcingCredits = credits === 'force'
   loading = loadInner({ cold, credits }).finally(() => { loading = null })
   return loading
 }
@@ -1454,9 +1526,6 @@ async function loadInner({ cold, credits }) {
         return id !== 'antigravity' && id !== 'gemini_api'
       })
       const pluginProviders = accountProviders
-      const balanceProviders = accountProviders.filter(
-        id => statuses[id]?.capabilities?.balances !== false,
-      )
       const checkinProviders = accountProviders.filter(
         id => statuses[id]?.capabilities?.plugin !== false
           && statuses[id]?.capabilities?.creditStatus !== false,
@@ -1470,10 +1539,14 @@ async function loadInner({ cold, credits }) {
       // 的判据**：不知道今天签没签，就不能给「领取」按钮。所以只在真正需要时查
       // （冷刷新或刚领取完），不跟着热心跳跑。
       const wantCheckin = credits === 'force' || credits !== 'skip'
+      const previousCredits = new Map(externalRows.map(row => [row.id, row]))
       const [creditLists, checkinLists] = await Promise.all([
         wantCredits
-          ? Promise.all(balanceProviders.map(provider =>
-              rpc('credits.balances', { provider }).catch(() => null)))
+          ? Promise.all(accountProviders.flatMap((provider, index) => {
+              if (statuses[provider]?.capabilities?.balances === false) return []
+              const accounts = pluginLists[index]?.value?.accounts || []
+              return [readProviderCredits(provider, accounts, previousCredits, credits === 'force')]
+            }))
           : Promise.resolve([]),
         wantCheckin
           ? Promise.all(checkinProviders.map(provider =>
@@ -1506,20 +1579,7 @@ async function loadInner({ cold, credits }) {
           }
         })
       }
-      // 这一轮没查积分时沿用上一轮读数：把旧值按账号取回来，别让它变成「无读数」。
-      const previousCredits = new Map()
-      if (!wantCredits) {
-        for (const row of externalRows) {
-          if (row.balance || row.balanceError) previousCredits.set(row.id, row)
-        }
-      }
-
-      const creditById = new Map()
-      for (const reply of creditLists) {
-        for (const row of reply?.value?.accounts || []) {
-          if (row?.accountId) creditById.set(row.accountId, row)
-        }
-      }
+      const creditsByProvider = new Map(creditLists)
 
       const seen = new Set(local.map(item => item.id))
       const external = []
@@ -1537,9 +1597,14 @@ async function loadInner({ cold, credits }) {
           if (!row?.id || seen.has(row.id)) continue
           seen.add(row.id)
           const runtime = stateById.get(row.id) || {}
-          const cached = previousCredits.get(row.id) || null
-          const credit = creditById.get(row.id) || null
-          const balanceError = credit?.error ?? cached?.balanceError ?? ''
+          const previous = previousCredits.get(row.id)
+          const cached = previous?.provider === provider ? previous : null
+          const queried = creditsByProvider.has(provider)
+          const credit = creditsByProvider.get(provider)?.get(row.id)
+          let balance = queried ? credit?.balance : cached?.balance
+          let balanceError = (queried ? credit?.error : cached?.balanceError) || ''
+          let balanceAt = queried ? credit?.at : cached?.balanceAt
+          let balanceStale = !queried && cached?.balanceStale
           const expiresAt = Number(row.expiresAt || 0)
           const refreshable = row.refreshable !== false
           // APIG.0602 / security token has expired 仅表示 2 小时短期访问令牌到期；
@@ -1549,6 +1614,14 @@ async function loadInner({ cold, credits }) {
           const shortTokenExpired = /APIG\.0602|security token has expired|credential expired/i.test(balanceError)
           const tokenDead = terminalAuthError
             || (!refreshable && (shortTokenExpired || (expiresAt > 0 && expiresAt <= Date.now())))
+          if (provider === 'codearts' && queried && !codeArtsSummary(balance)) {
+            balanceError ||= '未返回该账号的积分，请点刷新重查'
+            if (codeArtsSummary(cached?.balance) && !tokenDead && !/非积分计费|Token 计费|无积分余额/.test(balanceError)) {
+              balance = cached.balance
+              balanceAt = cached.balanceAt
+              balanceStale = true
+            }
+          }
           // 插件行直接来自 channel-pack 的实时 account.list。它包含
           // modelRateLimits 的账号级冷却，优先于 /ui/state 中可能滞后的运行态。
           const rawStatus = row.status === 'cooldown'
@@ -1577,9 +1650,10 @@ async function loadInner({ cold, credits }) {
             cooldown_until_ms: row.cooldown_until_ms ?? 0,
             rate_limit_details: row.rate_limit_details || [],
             // 这一轮没查积分时沿用上次读数，并带上它的时刻（页面会标出来）。
-            balance: credit?.balance ?? cached?.balance ?? null,
+            balance: balance ?? null,
             balanceError,
-            balanceAt: credit ? lastCreditsAt : (cached?.balanceAt ?? 0),
+            balanceAt: balanceAt ?? 0,
+            balanceStale,
             // 领取能力与今日签到态。同一个渠道的所有账号共享能力。
             canClaim: caps.claim === true,
             checkin: checkinById.get(row.id) || null,
@@ -2052,6 +2126,13 @@ if (connected && !autoUpdateChecked) {
   }, 2500)
 }
 
+function loadDueData() {
+  const now = Date.now()
+  // 跳过积分的冷刷新不能推迟已经到期的积分查询。
+  const due = creditsMode === 'auto' && creditsDue(now)
+  return load({ cold: due || now - lastColdAt >= COLD_MS, credits: due ? 'auto' : 'skip' })
+}
+
 /**
  * 定时器只在窗口前台跑。`document.hidden` 时把定时器停掉、把状态写清楚：
  * 一个最小化了一夜的窗口不该继续每分钟去问上游要积分。
@@ -2070,12 +2151,7 @@ function startTimers() {
   }, TICK_MS)
   coldTimer = setInterval(() => {
     if (!connected && connectRequired) return
-    const now = Date.now()
-    if (now - lastColdAt >= COLD_MS) {
-      void load({ cold: true, credits: creditsMode === 'auto' && creditsDue(now) ? 'auto' : 'skip' })
-    } else {
-      void load({ cold: false })
-    }
+    void loadDueData()
   }, HOT_MS)
 }
 
@@ -2093,7 +2169,7 @@ document.addEventListener('visibilitychange', () => {
     return
   }
   // 回到前台补一轮：这段时间里上游可能已经被别人打满了。
-  void load({ cold: Date.now() - lastColdAt >= COLD_MS, credits: 'skip' })
+  void loadDueData()
   startTimers()
 })
 

@@ -174,6 +174,8 @@ async function tick(delay) {
 
 const requests = []
 let creditsGeneration = 0
+let codeartsFixture = null
+let codeartsIds = ['ca-a', 'ca-b']
 // 签到相关：领取是一次写操作，要能验证「点了到底发了几次、发给了谁」。
 const claims = []
 let checkinState = false
@@ -203,6 +205,19 @@ function quotaPayload() {
 }
 
 function rpcPayload(method, payload) {
+  if (codeartsFixture) {
+    if (method === 'provider.status') {
+      return { ok: true, value: { statuses: {
+        codearts: { accounts: { total: codeartsIds.length }, capabilities: { plugin: true, balances: true } },
+      } } }
+    }
+    if (method === 'account.list') {
+      return { ok: true, value: { accounts: codeartsIds.map(id => ({
+        id, nickname: id, provider: 'codearts', enabled: true, status: 'active',
+      })) } }
+    }
+    if (method === 'credits.balances') return codeartsFixture()
+  }
   if (method === 'provider.status') {
     // `plugin` 是后端新增的分流标志。前端不再靠 `id !== 'antigravity'` 判断
     // 「这个渠道的账号在插件里」——加一个本机渠道（gemini_api）之后那条判断
@@ -575,6 +590,104 @@ if (desktop) {
     item => item.url === '/ui/update-apply' && item.method === 'POST')
     && /即将重启/.test(elementFor('update-status').textContent))
 }
+
+// CodeArts 同时返回总包和构成它的子包。两账号中一个缺行，另一个仍应正常更新。
+const caRow = id => roster.rows.find(row => row.dataset.id === id)?.innerHTML || ''
+const caReply = (...accounts) => ({ ok: true, value: { accounts } })
+function caBalance(accountId, remaining) {
+  return { accountId, balance: { total: remaining, packages: [
+    { name: '总积分包', total: 50, remaining, unit: 'credit' },
+    { name: '赠送积分包', total: 50, remaining, unit: 'credit' },
+  ] } }
+}
+reset()
+let caReads = 0
+codeartsFixture = () => ++caReads === 1
+  ? caReply(caBalance('ca-a', 22.75))
+  : caReply(caBalance('ca-b', 50))
+// 恢复自动轮询，模拟进入页面时先拿到未包含第二个账号的缓存。
+await creditsBtn.listeners.click[0]()
+check('CodeArts 首次缺行只补查一次', caReads, 2)
+ok('补查不丢其它账号的有效读数和小数', caRow('ca-a').includes('22.75 / 50'))
+ok('CodeArts 总包与子包不重复相加', caRow('ca-b').includes('50 / 50') && !caRow('ca-b').includes('100 / 100'))
+const firstTime = caRow('ca-b').match(/\d{2}:\d{2}:\d{2}/)?.[0]
+reset()
+Date.now = () => fakeNow + 60_000
+codeartsFixture = () => caReply(caBalance('ca-a', 15))
+await reload.listeners.click[0]()
+check('手动刷新绕过 CodeArts 余额缓存', requests.find(item => item.rpc === 'credits.balances')?.body.payload.force, true)
+ok('单号漏行保留原余额和读数时间，并明确标旧', Boolean(firstTime)
+  && caRow('ca-b').includes(firstTime) && caRow('ca-b').includes('50 / 50')
+  && caRow('ca-b').includes('上次') && !caRow('ca-b').includes('无读数'))
+ok('正常账号不沿用旧值', caRow('ca-a').includes('15 / 50') && !caRow('ca-a').includes('上次'))
+codeartsFixture = () => caReply(caBalance('ca-a', 10), { accountId: 'ca-b', balance: null, error: 'fetch failed' })
+await reload.listeners.click[0]()
+ok('单号网络故障显示旧读数与原因', caRow('ca-b').includes('50 / 50') && caRow('ca-b').includes('fetch failed'))
+codeartsFixture = () => ({ ok: false, error: { message: '插件查询失败' } })
+await reload.listeners.click[0]()
+ok('整次积分 RPC 失败也不清空已有读数', caRow('ca-a').includes('10 / 50') && caRow('ca-b').includes('50 / 50'))
+codeartsFixture = () => caReply(caBalance('ca-a', 8), { accountId: 'ca-b', balance: { total: 0, packages: [] } })
+await reload.listeners.click[0]()
+ok('明确返回零积分时清掉旧值，不虚构上限', caRow('ca-b').includes('>0 积分<')
+  && !/上次|无读数|50 \/ 50|0 \/ 0|fetch failed/.test(caRow('ca-b')))
+codeartsFixture = () => caReply(caBalance('ca-a', 7), { accountId: 'ca-b', balance: null, error: 'STS5.1806' })
+await reload.listeners.click[0]()
+ok('明确授权失效显示需重登，不用历史读数遮盖', caRow('ca-b').includes('需重登') && !caRow('ca-b').includes('上次'))
+ok('积分重查不触发账号续期或写操作', requests.every(item => !['account.update', 'account.refresh', 'account.delete'].includes(item.rpc)))
+reset()
+codeartsFixture = () => caReply(caBalance('ca-a', 6), caBalance('ca-b', 3))
+// 15 秒心跳尚在返回时连点两次刷新，应合并成一次强制查询。
+await Promise.all([tick(15_000), reload.listeners.click[0](), reload.listeners.click[0]()])
+check('心跳期间点击刷新不被吞掉，连点不重复查询', requests.filter(item => item.rpc === 'credits.balances').length, 1)
+ok('积分恢复后解除错误提示', caRow('ca-b').includes('3 / 50') && !/需重登|STS5|上次读数/.test(caRow('ca-b')))
+reset()
+documentStub.hidden = true
+documentStub.listeners.visibilitychange.forEach(handler => handler())
+Date.now = () => fakeNow + 7 * 60_000
+documentStub.hidden = false
+documentStub.listeners.visibilitychange.forEach(handler => handler())
+await new Promise(resolve => setImmediate(resolve))
+check('自动模式下久置回前台补查到期积分', requests.filter(item => item.rpc === 'credits.balances').length, 1)
+reset()
+await creditsBtn.listeners.click[0]()
+codeartsFixture = () => caReply(caBalance('ca-a', 1), { accountId: 'ca-b', balance: null, error: '非积分计费账户，无积分余额' })
+await reload.listeners.click[0]()
+ok('转为非积分计费时不再沿用旧值', caRow('ca-b').includes('非积分计费') && !caRow('ca-b').includes('3 / 50'))
+codeartsFixture = () => caReply(caBalance('ca-a', 1))
+await reload.listeners.click[0]()
+ok('没有可用历史时明确显示缺行原因', caRow('ca-b').includes('未返回该账号的积分'))
+check('手动模式下不自动补查遗漏的账号', requests.filter(item => item.rpc === 'credits.balances').length, 2)
+codeartsIds = ['ca-a']
+await reload.listeners.click[0]()
+check('离开列表的账号不残留在页面', caRow('ca-b'), '')
+codeartsIds = ['ca-a', 'ca-b']
+caReads = 0
+codeartsFixture = () => {
+  if (++caReads === 1) throw new TypeError('Failed to fetch')
+  return caReply(caBalance('ca-a', 4), caBalance('ca-b', 20))
+}
+await creditsBtn.listeners.click[0]()
+check('自动模式下重新入池的账号首次请求中断后补查一次', caReads, 2)
+ok('重新入池后显示补查拿到的真实数值', caRow('ca-b').includes('20 / 50'))
+codeartsFixture = () => caReply(caBalance('ca-a', 4), { accountId: 'ca-b', balance: null, error: 'STS5.1806' })
+await reload.listeners.click[0]()
+caReads = 0
+codeartsFixture = () => {
+  caReads++
+  return caReply(caBalance('ca-a', 4), { accountId: 'ca-b', balance: null, error: 'HTTP 429' })
+}
+await reload.listeners.click[0]()
+check('上游明确限流时不再补查', caReads, 1)
+caReads = 0
+codeartsFixture = () => ++caReads === 1
+  ? caReply(caBalance('ca-a', 4), { accountId: 'ca-b', balance: null, error: 'fetch failed' })
+  : caReply({ accountId: 'ca-b', balance: null, error: 'STS5.1806' })
+await reload.listeners.click[0]()
+check('网络失败只补查一次，重查后不再循环', caReads, 2)
+ok('补查返回明确授权错误时不保留初次网络异常', caRow('ca-b').includes('需重登')
+  && caRow('ca-b').includes('STS5.1806') && !caRow('ca-b').includes('fetch failed'))
+Date.now = originalNow
+codeartsFixture = null
 
 /* 长时间挂后台后会话过期（Cookie 丢失或本机重启但密钥未变）：
    1. 回到前台时单飞静默换取新会话并无感重试，绝不弹「连接本机网关」；
