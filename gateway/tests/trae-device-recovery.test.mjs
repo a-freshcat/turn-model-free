@@ -86,6 +86,12 @@ function buildTraeHarness({ fetchImpl, accountPool, resolveCredential }) {
     'var TRAE_ROTATABLE_RATE_LIMIT = "TRAE_ROTATABLE_RATE_LIMIT";',
     'var TRAE_MACHINE_ID_ROTATE_EVERY = 4;',
     'var TRAE_MAX_CONTEXT_TOKENS = 1e6;',
+    'var SESSION_DEAD_EXPLICIT_MARKERS = ["token \\u5931\\u6548", "token invalid", "token expired", "invalid token", "unauthorized", "not logged in", "please login", "\\u8BF7\\u5148\\u767B\\u5F55"];',
+    'var TRAE_SESSION_DEAD_CODES = new Set([1001, 20101]);',
+    'var TRAE_ROTATABLE_AUTH_ERROR = "TRAE_ROTATABLE_AUTH_ERROR";',
+    extractFunction('isTraeSessionDeadError'),
+    extractFunction('isTraeU002'),
+    extractFunction('traeAccessRejected'),
     extractFunction('classifyTraeError'),
     extractFunction('shouldRotateTraeAccount'),
     extractFunction('recordsTraeRateLimit'),
@@ -166,6 +172,83 @@ function buildTraeHarness({ fetchImpl, accountPool, resolveCredential }) {
   })
   return { adapter, FakeLlmError, ledgerReports }
 }
+
+test('TRAE U002 is a terminal permission error in SSE and collected completions', async () => {
+  const section = (start, end) => pack.slice(pack.indexOf(start), pack.indexOf(end, pack.indexOf(start)))
+  const { toOpenAiSse, collectOpenAiCompletion } = new Function([
+    section('var OpenAiGatewayError = class', 'function normalizeMaxTokens('),
+    section('var MISSING_MODEL_PATTERNS =', 'function findCaseInsensitiveSuggestion('),
+    section('async function withSuggestion(', '// vendor/channel-pack/src/openai-gateway/responses.ts'),
+    'return { toOpenAiSse, collectOpenAiCompletion }',
+  ].join('\n'))()
+  const denied = '{"code":4011,"message":"access_rejected [U002]"}'
+  const event = 'event:error\ndata:' + denied + '\n\n'
+  for (const stream of [true, false]) {
+    for (const reply of [
+      () => makeErrorResponse(403, denied),
+      () => makeErrorResponse(429, denied),
+      () => makeSseResponse([event]),
+      () => makeSseResponse(['event:output\ndata:{"response":"hello"}\n\n', event]),
+      () => makeSseResponse(['event:error\ndata:{"code":"4011","msg":"ACCESS_REJECTED [u002]"}\n\n']),
+    ]) {
+      let sends = 0
+      const { adapter } = buildTraeHarness({
+        accountPool: {
+          findAccountIdByCredential: async () => 'a',
+          getAvailableAccount: async () => assert.fail('must not rotate on rejection'),
+          updateModelRateLimit: async () => assert.fail('must not write quota cooldown'),
+        },
+        resolveCredential: async () => ({ access_token: 'fixture' }),
+        fetchImpl: async () => { sends++; return reply() },
+      })
+      adapter.options.refresh = async () => assert.fail('must not refresh on rejection')
+      const chunks = adapter.stream({ model: 'demo', messages: [{ role: 'user', content: 'test' }] })
+      const verify = error => {
+        assert.equal(error.code, 'trae_access_rejected')
+        assert.equal(error.status, 422)
+        assert.equal(error.type, 'permission_error')
+        if (stream) assert.equal(error.retryable, false)
+        assert.match(error.message, /U002/)
+        // DSH scans the message itself when the stream has already returned HTTP 200.
+        assert.doesNotMatch(error.message, /\b(?:401|403|429)\b|rate.?limit/i)
+        return true
+      }
+      if (stream) {
+        const frames = []
+        for await (const frame of toOpenAiSse(chunks, 'test', 'trae/demo')) frames.push(frame)
+        assert.equal(frames.at(-1), 'data: [DONE]\n\n')
+        verify(JSON.parse(frames.at(-2).slice(6)).error)
+      } else {
+        await assert.rejects(collectOpenAiCompletion(chunks, 'test', 'trae/demo'), verify)
+      }
+      assert.equal(sends, 1)
+    }
+  }
+})
+
+test('ordinary HTTP 4011 remains retryable, but a later U002 ends the request', async () => {
+  for (const denied of [false, true]) {
+    let sends = 0
+    const { adapter } = buildTraeHarness({
+      accountPool: {
+        findAccountIdByCredential: async () => 'a',
+        getAvailableAccount: async (_, __, tried) => tried.has('b') ? null
+          : { entry: { id: 'b' }, credential: { access_token: 'b' } },
+        updateModelRateLimit: async () => assert.fail('unexpected cooldown'),
+      },
+      resolveCredential: async () => ({ access_token: 'a' }),
+      fetchImpl: async () => {
+        sends++
+        const message = denied && sends === 2 ? 'access_rejected [U002]' : 'rate limit exceeded'
+        return makeErrorResponse(403, JSON.stringify({ code: 4011, message }))
+      },
+    })
+    adapter.options.refresh = async () => assert.fail('4011 does not require a refresh')
+    await assert.rejects(adapter.stream({ model: 'demo', messages: [] }).next(),
+      { code: denied ? 'trae_access_rejected' : 'RATE_LIMIT', status: denied ? 422 : 429 })
+    assert.equal(sends, 2)
+  }
+})
 
 test('deriveDeviceId15 always produces a deterministic 15-digit id without leading zero', () => {
   const seededStreamSrc = extractFunction('seededStream')

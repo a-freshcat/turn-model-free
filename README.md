@@ -2,9 +2,19 @@
 
 本机模型账号管理与 OpenAI 兼容 API 网关。提供独立桌面客户端与网页端双模式：统一管理多家模型渠道的账号、查看积分与配额用量、设置账号使用策略，并把可用模型以统一的 OpenAI 兼容接口提供给任意客户端。
 
-**当前版本 v1.6.4** · [下载最新版本](https://github.com/a-freshcat/turn-model-free/releases/latest) · [更新记录](CHANGELOG.md)
+**当前版本 v1.7.3** · [下载最新版本](https://github.com/a-freshcat/turn-model-free/releases/latest) · [更新记录](CHANGELOG.md)
 
 ---
+
+> **TRAE 国内版升级提醒（v1.7.3）**：v1.7.2 及更早版本使用的 TRAE 旧对话接口已被上游停用，旧版现在只能查询账号 / 模型 / 积分和每日签到，**无法对话**。需要使用 TRAE 聊天请升级到 **v1.7.3**（切到 TRAE CN V5 接口）。升级时请保留本机账号配置和凭据，退出程序后再替换文件。
+
+## 1.7.3 更新
+
+- **TRAE 国内版（`trae`）对话升级到 V5**：改用 agent-v5 接口（AES-256-GCM 加密请求、模型别名与思考档位映射、设备指纹、账号轮换 / 刷新 / 账本）。支持流式与非流式对话、思维内容、工具调用（`ToolSearch` → `DeferExecuteTool` 工具桥）和 usage；`404` 自动回退 V3，`5900000` 自动换 function；空完成与“纯思考无正文”不再静默成功，自动重试 / 换号，耗尽后按 `EMPTY_RESPONSE` 交给 DSH 重试。
+- **兼容与修复**：保留旧版模型别名（`Doubao_1_6` / `doubao-for-auto` → `Doubao-Seed-Code`）；长会话按 180k token 预算裁剪；`4011 access_rejected [U002]` 返回不可重试的 `422 trae_access_rejected`，不暂停其它渠道；修复模型偶发“只有思考没有回答”或把不存在的工具（如 `user_input`）误当提示词注入而拒答的问题（拦截跑偏回复并在同一会话提醒模型继续任务）。
+- **已知限制**：V5 暂不支持图片上传（图片会变成文字占位）；暂不支持企业自定义模型（`config_source=2`）。
+- **其它更新**：CodeArts 积分显示修复（重复计数、无读数、手动刷新，2026-12-28 同版本更新已含）；WorkBuddy / CodeArts 渠道保护与 TRAE 错误隔离；`trae_access_rejected` / `RATE_LIMIT` 只影响本次调用。
+- **应急开关**：`DSH_TRAE_V5_DISABLE=1` 或 `Dsh_TRAE_V5=0` 可临时关闭 V5（仅当旧接口仍可用时才有意义）。
 
 ## 1.6.4 更新
 
@@ -47,7 +57,7 @@
 | `workbuddy` | 腾讯 WorkBuddy 国际版 | 浏览器登录 | 积分查询；含 DeepSeek-V4.1-Flash 免费额度与 SG 付费积分双模型 |
 | `qoder` | 阿里 Qoder（国际版） | 浏览器 / 设备授权 | 签到状态：可领 / 已领 / 不可领（附原因） |
 | `qodercn` | 阿里 Qoder CN | 浏览器 / 设备授权 | 签到状态：可领 / 已领 / 不可领（附原因） |
-| `trae` | 字节 TRAE 国内版 Lite | 手机号登录 | 每日签到、积分查询与领取 |
+| `trae` | 字节 TRAE 国内版 Lite（对话已升级 V5，需 v1.7.3 及以上） | 手机号登录 | 每日签到、积分查询与领取 |
 | `raccoon` | Raccoon | 本地登录页 | 积分查询 |
 | `zcode` | ZCode（bigmodel / zai） | 浏览器登录 | 积分查询 |
 | `minimax` | MiniMax Code | 浏览器 / 设备授权 | 积分、签到 |

@@ -363,6 +363,9 @@ async def observe_error_value(guard, raw, *, provider=None, http_status=200, obs
     code = error.get('code')
     if type(code) not in (str, int):
         code = None
+    if provider == 'trae' and code in ('trae_access_rejected', 'RATE_LIMIT'):
+        # TRAE 的明确访问拒绝（U002）和短期限流只影响本次请求，不暂停渠道或其它渠道。
+        return None
     reason = {11128: 'channel_11128', '11128': 'channel_11128',
               11140: 'account_restricted', '11140': 'account_restricted',
               401: 'http_401', 403: 'http_403', 429: 'http_429',

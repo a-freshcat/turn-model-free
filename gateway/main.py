@@ -712,6 +712,22 @@ async def _plugin_chat(body: ChatRequest, request: Request):
         return rejected_response(403)
     if upstream.status_code != 200:
         try:
+            # TRAE 的明确访问拒绝和短期限流仅影响本次调用。其它 403/429 保留原保护策略。
+            if provider == 'trae' and upstream.status_code in (403, 422, 429):
+                detail = await upstream.aread()
+                try:
+                    value = json.loads(detail)
+                except (ValueError, RecursionError):
+                    value = None
+                error = value.get("error") if isinstance(value, dict) else None
+                expected = "RATE_LIMIT" if upstream.status_code == 429 else "trae_access_rejected"
+                if isinstance(error, dict) and error.get("code") == expected:
+                    if upstream.status_code == 403:
+                        # 兼容尚未重启、仍以 403 表示 U002 的旧版插件网关。
+                        error.update(status=422, retryable=False, type="permission_error",
+                                     message="TRAE 拒绝了本次请求（4011 access_rejected [U002]），请检查 TRAE 账号的访问权限。")
+                        return JSONResponse(value, status_code=422)
+                    return JSONResponse(value, status_code=upstream.status_code)
             if provider == 'buddy' and upstream.status_code in (400, 403):
                 detail = await upstream.aread()
                 if await observe_error_value(guard, detail, provider=provider, observe_other=False):

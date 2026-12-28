@@ -1,5 +1,35 @@
 # 版本变更
 
+## v1.7.3 — 2026-12-29
+
+### 重要：旧版 TRAE 旧接口已失效
+
+- **1.7.2 及更早版本**使用的 TRAE CN 旧对话接口已被上游停用，旧版现在只能查询账号、模型与积分、完成每日签到，**无法进行对话**。
+- 如需使用 TRAE 对话，请升级到 **1.7.3**。新版已切换到 TRAE CN 的 agent-v5 接口（`POST https://api5-normal.mchost.guru/api/agent/v5/generate`，AES-256-GCM 加密请求体）。
+
+### TRAE 国内版（`trae`）对话迁移到 V5
+
+- 移植 Magpie 0.2.102 的 V5 桥接逻辑：请求模板、加密签名、设备指纹（15 位 `device_id` + 64 位 `machine_id`）、账号轮换 / 凭据刷新 / 账本上报，以及 404 时自动回退 V3。
+- 兼容原有模型别名：`Doubao_1_6` / `doubao-for-auto` → `Doubao-Seed-Code`；思考档位 `low` → `light`、`medium`/`high` → `high`、`max`/`xhigh` → `extra_high`。
+- 工具调用桥：MCP 工具以 deferred 方式随请求发送，模型经 `ToolSearch` → `DeferExecuteTool` 取回并执行客户端声明的工具；桥接层负责解包真实工具名与参数。
+- 长上下文按 180k 输入 token 预算自动裁剪（保留系统提示与最新消息，超出部分截尾）；`5900000` 等 function 拒绝自动换 `solo_agent` / `solo_work_lite` 等候选函数重试。
+- 流式 / 非流式对话、思考内容、工具调用与 usage 统一映射回现有 OpenAI 兼容输出；并发请求的凭据相互隔离。
+- 失败分类：`4011 access_rejected [U002]` → `422 trae_access_rejected`（不可重试，仅影响本次请求，不暂停其它渠道）；`5900000` 换 function；空完成自动重试（单账号退避、多账号轮换，耗尽后返回 DSH 可识别的 `EMPTY_RESPONSE`），不再把空完成误报为成功。
+- 修复 TRAE 的 `trae_access_rejected` / `RATE_LIMIT` 错误触发通用渠道保护的问题；现在只影响本次调用。
+- 修复 V5 模型偶发“只有思考、没有正文也没有工具调用”却以正常 `stop` 结束的问题：这类型回答现在会被判为可重试的空完成（或 `V5_NO_OUTPUT` → `EMPTY_RESPONSE`），并且当模型错误地把不存在的工具（如 `user_input`）当作被注入的提示词而拒答时，桥接层会拦截该跑偏回复、不把它发给用户，并在同一会话中提醒模型继续原任务。
+- 应急关闭 V5：设置环境变量 `DSH_TRAE_V5_DISABLE=1`（或 `Dsh_TRAE_V5=0`）可回退旧路径；仅在确认旧接口仍有区域可用时使用。
+
+### 已知限制
+
+- V5 暂不支持图片上传：图片附件在请求中会变成文字占位，模型看不到原图。
+- 暂不支持企业自定义模型（`config_source=2`）的租户配置查询。
+- V5 为上游实验性接口，行为可能随官方更新变化；若对话异常请先查看网关诊断信息后重启「检查更新」到最新版本。
+
+### 其它
+
+- 移除已过期的旧设备恢复测试（`test_trae_device_recovery.test.mjs`），保留并扩充新的 `trae-device-recovery.test.mjs`（覆盖 U002、4011 限流与旧 device_id 归一）。
+- 新增 TRAE V5 回归测试：空完成重试、纯推理无正文不静默成功、跑偏工具拒答拦截、工具桥与流式输出。
+
 ## v1.7.2 — 2026-12-24
 
 ### 2026-12-28 同版本更新 · 华为 CodeArts 积分显示

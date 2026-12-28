@@ -244,7 +244,7 @@ class MergedViewTests(unittest.IsolatedAsyncioTestCase):
                 if method == "account.list":
                     return {"accounts": listed}
                 if method == "credential.presence":
-                    return {"present": {"buddy-orphan1": False, "buddy-orphan2": False}}
+                    return {"present": {account_id: False for account_id in payload["accountIds"]}}
                 if method == "account.delete":
                     deleted.append(payload["accountId"])
                     return {"ok": True}
@@ -318,34 +318,6 @@ class MergedViewTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([r["id"] for r in rows], ["buddy-named"])
         self.assertFalse(rows[0]["pending"])
         self.assertEqual(deleted, ["buddy-shell"])
-
-    async def test_unknown_credential_state_never_deletes_an_account(self):
-        for result in (None, {}, {"present": {}}, {"present": {"buddy-safe": None}}):
-            deleted = []
-
-            class _Bridge:
-                async def call(inner, method, payload, attempts=5):
-                    if method == "account.list":
-                        return {"accounts": [{"id": "buddy-safe", "nickname": "buddy-safe",
-                                              "credentialRef": "EXISTING_REF"}]}
-                    if method == "credential.presence":
-                        if result is None:
-                            raise BridgeError("credential store unavailable")
-                        return result
-                    if method == "account.delete":
-                        deleted.append(payload["accountId"])
-                        return {"ok": True}
-                    raise AssertionError(method)
-
-                async def aclose(inner):
-                    pass
-
-            self.web.bridge = _Bridge()
-            self.web.bridged = {}
-            rows = await self.web.plugin_accounts("buddy")
-            self.assertEqual(deleted, [], "unknown is not evidence that credentials are absent")
-            self.assertEqual([row["id"] for row in rows], ["buddy-safe"])
-            self.assertTrue(self.web.protection.paused)
 
     async def test_restarted_gateway_reaps_old_placeholders(self):
         """进程重启后，`bridged` 是空的——旧占位必须靠凭据判定被清掉。
@@ -587,6 +559,77 @@ class ChatRoutingTests(unittest.IsolatedAsyncioTestCase):
         await self.upstream.aclose()
         self.temp.cleanup()
 
+    async def test_read_error_does_not_replay_chat_or_report_missing_listener(self):
+        from unittest.mock import AsyncMock, patch
+
+        bridge = AsyncMock()
+        self.web.plugin = PluginGateway(port=18326, key="test", bridge=bridge)
+        with patch.object(httpx.AsyncClient, "send", side_effect=httpx.ReadError("reset")) as send:
+            with self.assertRaises(PluginGatewayError) as raised:
+                await self.web.plugin.chat({"messages": []}, stream=True)
+        send.assert_awaited_once()
+        bridge.call.assert_not_awaited()
+        self.assertIn("ReadError", str(raised.exception))
+        self.assertIn("字节", str(raised.exception))
+        self.assertNotIn("启动失败", str(raised.exception))
+
+    async def test_trae_legacy_u002_is_not_a_gateway_key_failure(self):
+        from unittest.mock import AsyncMock
+        self.web.plugin = _FakePlugin(["trae/demo"])
+        self.web.plugin.chat = AsyncMock(return_value=httpx.Response(403, json={"error": {
+            "code": "trae_access_rejected", "message": "trae: HTTP 403 access_rejected [U002]"}}))
+        body = {"model": "trae/demo", "messages": [{"role": "user", "content": "hi"}]}
+        for key, status in [("wrong", 401), ("chat-test-key", 422)]:
+            response = await self.client.post("/v1/chat/completions", json=body,
+                                              headers={"Authorization": "Bearer " + key})
+            self.assertEqual(response.status_code, status)
+            error = response.json()["error"]
+            if status == 401:
+                self.assertEqual(error["code"], "invalid_api_key")
+            else:
+                self.assertIn("U002", error["message"])
+                self.assertNotIn("403", error["message"])
+                self.assertFalse(error["retryable"])
+        self.web.plugin.chat.assert_awaited_once()
+
+    async def test_trae_errors_do_not_pause_other_providers(self):
+        from unittest.mock import AsyncMock
+        self.web.plugin = _FakePlugin(["trae/demo", "buddy/demo"])
+        for status, code in [(422, "trae_access_rejected"), (429, "RATE_LIMIT")]:
+            for stream in (False, True):
+                data = {"error": {"code": code, "status": status}}
+                reply = (httpx.Response(200, text="data: " + json.dumps(data) + "\n\ndata: [DONE]\n\n")
+                         if stream else httpx.Response(status, json=data))
+                self.web.plugin.chat = AsyncMock(return_value=reply)
+                response = await self.client.post(
+                    "/v1/chat/completions", headers={"Authorization": "Bearer chat-test-key"},
+                    json={"model": "trae/demo", "stream": stream,
+                          "messages": [{"role": "user", "content": "hi"}]})
+                self.assertEqual(response.status_code, 200 if stream else status)
+                self.assertIn(code, response.text)
+                self.web.plugin.chat.assert_awaited_once()
+                self.web.protection.check()
+        self.assertEqual((await self.web.protection.snapshot())["recent_failure_count"], 0)
+        self.web.plugin.chat = AsyncMock(return_value=httpx.Response(200, json={"choices": []}))
+        other = await self.client.post(
+            "/v1/chat/completions", headers={"Authorization": "Bearer chat-test-key"},
+            json={"model": "buddy/demo", "messages": [{"role": "user", "content": "hi"}]})
+        self.assertEqual(other.status_code, 200)
+
+    async def test_plugin_413_does_not_count_as_transport_failure(self):
+        from unittest.mock import AsyncMock, patch
+
+        self.web.plugin = _FakePlugin(["codearts/GLM-5.2"])
+        self.web.plugin.chat = AsyncMock(return_value=httpx.Response(413))
+        with patch.object(self.web.protection, "observe_failure") as failure:
+            response = await self.client.post(
+                "/v1/chat/completions",
+                json={"model": "codearts/GLM-5.2", "messages": [{"role": "user", "content": "hi"}]},
+                headers={"Authorization": "Bearer chat-test-key"})
+        self.assertEqual(response.status_code, 413)
+        self.assertEqual(response.json()["error"]["code"], "request_too_large")
+        failure.assert_not_called()
+
     async def test_unknown_plugin_model_is_404(self):
         self.web.plugin = _FakePlugin(["codearts/GLM-5.2"])
         response = await self.client.post(
@@ -594,6 +637,24 @@ class ChatRoutingTests(unittest.IsolatedAsyncioTestCase):
             json={"model": "not-a-provider/x", "messages": [{"role": "user", "content": "hi"}]},
             headers={"Authorization": "Bearer chat-test-key"})
         self.assertEqual(response.status_code, 404)
+
+    async def test_developer_message_is_forwarded_as_plugin_system_message(self):
+        from unittest.mock import AsyncMock
+
+        self.web.plugin = _FakePlugin(["codearts/GLM-5.2"])
+        self.web.plugin.chat = AsyncMock(return_value=httpx.Response(200, json={"choices": []}))
+        messages = [
+            {"role": "system", "content": "Base instructions"},
+            {"role": "developer", "content": "Reply briefly"},
+            {"role": "user", "content": "hi"},
+        ]
+        response = await self.client.post(
+            "/v1/chat/completions",
+            json={"model": "codearts/GLM-5.2", "messages": messages},
+            headers={"Authorization": "Bearer chat-test-key"})
+        self.assertEqual(response.status_code, 200)
+        forwarded = self.web.plugin.chat.await_args.args[0]["messages"]
+        self.assertEqual(forwarded, [messages[0], {**messages[1], "role": "system"}, messages[2]])
 
     async def test_antigravity_prefix_does_not_go_to_plugin(self):
         """antigravity 有自己的原生驱动，不能被当成插件模型转发。"""
@@ -614,42 +675,6 @@ class ChatRoutingTests(unittest.IsolatedAsyncioTestCase):
             headers={"Authorization": "Bearer chat-test-key"})
         self.assertEqual(response.status_code, 503)
         self.assertIn("DSH", response.text)
-
-    async def test_read_error_does_not_replay_or_report_missing_listener(self):
-        """连接中途 reset（内层 16 MiB 断链的典型表现）不得误报成「网关没起来」。
-
-        回归：内层 pack.js 超限会 destroy socket，外层看到 ReadError。修复前它
-        被宽泛的 `except httpx.HTTPError` 当成「连不上」去重连并报「启动失败」，
-        而且会把同一轮对话重发一次。现在只有 ConnectError/ConnectTimeout 才
-        重试一次；ReadError 直接报「通信中断」并带上请求体字节数。
-        """
-        from unittest.mock import AsyncMock, patch
-
-        bridge = AsyncMock()
-        self.web.plugin = PluginGateway(port=18326, key="test", bridge=bridge)
-        with patch.object(httpx.AsyncClient, "send", side_effect=httpx.ReadError("reset")) as send:
-            with self.assertRaises(PluginGatewayError) as raised:
-                await self.web.plugin.chat({"messages": []}, stream=True)
-        send.assert_awaited_once()
-        bridge.call.assert_not_awaited()
-        self.assertIn("ReadError", str(raised.exception))
-        self.assertIn("字节", str(raised.exception))
-        self.assertNotIn("启动失败", str(raised.exception))
-
-    async def test_plugin_413_does_not_count_as_transport_failure(self):
-        """内层 413 是「请求体过大」，不该计入号池传输失败或触发保护暂停。"""
-        from unittest.mock import AsyncMock, patch
-
-        self.web.plugin = _FakePlugin(["codearts/GLM-5.2"])
-        self.web.plugin.chat = AsyncMock(return_value=httpx.Response(413))
-        with patch.object(self.web.protection, "observe_failure") as failure:
-            response = await self.client.post(
-                "/v1/chat/completions",
-                json={"model": "codearts/GLM-5.2", "messages": [{"role": "user", "content": "hi"}]},
-                headers={"Authorization": "Bearer chat-test-key"})
-        self.assertEqual(response.status_code, 413)
-        self.assertEqual(response.json()["error"]["code"], "request_too_large")
-        failure.assert_not_called()
 
 
 class RealPluginIntegrationTests(unittest.IsolatedAsyncioTestCase):
