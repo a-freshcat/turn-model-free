@@ -279,6 +279,12 @@ def main():
         safe_shutdown_thread(server_thread, timeout=5.0)
         return EXIT_CONFIG_ERROR if startup.is_permanent_config_error else EXIT_ERROR
 
+    try:
+        import desktop_update
+        desktop_update.cleanup_stale_stages(ROOT)
+    except Exception:  # noqa: BLE001 - 清理旧更新暂存目录失败绝不能阻塞桌面启动
+        pass
+
     app_url = f"{base_url}/?desktop=1#bootstrap={bootstrap}"
 
     # 创建原生桌面应用窗口

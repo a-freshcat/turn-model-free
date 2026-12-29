@@ -4,6 +4,7 @@ import assert from 'node:assert/strict'
 import { createDecipheriv, createHash } from 'node:crypto'
 import fs from 'node:fs'
 import test from 'node:test'
+import { crc32 as zlibCrc32 } from 'node:zlib'
 
 // Resolve relative to this test file (tests/ -> ../vendor) so the suite runs
 // from any checkout: ROOT/tests/ and gateway/tests/ share the same layout.
@@ -81,7 +82,7 @@ function v5Helpers(extra = {}) {
     'isTraeU002', 'traeAccessRejected', 'classifyTraeError',
     'TRAE_V5_STALL_MS_OVERRIDE',
     `${body}
-    return { sealV5, v5Headers, v5Request, v5Events, v5Status, readSSE, mergeV5Args, declaredTools, offeredOf, flatten, fitV5, v5Tokens, readV5, wholeOf, plainPrompt, traeV5LevelOf, toolSearchText, resolveDeclared, beijingClock, parseTraeV5Error, traeV5WireEvents, traeV5SseResponse, TRAE_V5_OLD_IMAGE, TRAE_V5_UNSEEN_IMAGE };`
+    return { sealV5, v5Headers, v5Request, v5Events, v5Status, readSSE, mergeV5Args, declaredTools, offeredOf, flatten, fitV5, v5Tokens, readV5, wholeOf, plainPrompt, traeV5LevelOf, toolSearchText, resolveDeclared, beijingClock, parseTraeV5Error, traeV5HttpFailure, traeV5WireEvents, traeV5SseResponse, TRAE_V5_OLD_IMAGE, TRAE_V5_UNSEEN_IMAGE, traeV5Crc32, traeV5UploadImage, traeV5UploadImages, couldBecomeFabricatedToolRefusal };`
   )(...[
     'createCipheriv', 'randomBytes', 'randomUUID', 'createHash3', 'createHash', 'LlmError8', 'httpErrorCode5',
     'isTraeU002', 'traeAccessRejected', 'classifyTraeError', 'TRAE_V5_STALL_MS_OVERRIDE',
@@ -113,7 +114,7 @@ function v5HelpersPatched(stallMs) {
     .replace('// <<< traev5 port end', '')
     .replace('var TRAE_V5_STALL_MS = (() => {\n  const n = Number(process.env.DSH_TRAE_V5_STALL_MS ?? process.env.MAGPIE_TRAE_V5_STALL_MS);\n  return Number.isFinite(n) && n > 0 ? n : 120000;\n})();', `var TRAE_V5_STALL_MS = ${stallMs};`)
   assert.ok(stallMs === 120000 || body.includes(`var TRAE_V5_STALL_MS = ${stallMs};`), 'stall replacement must apply')
-  const exported = 'return { sealV5, v5Headers, v5Request, v5Events, v5Status, readSSE, mergeV5Args, declaredTools, offeredOf, flatten, fitV5, v5Tokens, readV5, wholeOf, plainPrompt, traeV5LevelOf, toolSearchText, resolveDeclared, beijingClock, parseTraeV5Error, traeV5WireEvents, traeV5SseResponse, TRAE_V5_OLD_IMAGE, TRAE_V5_UNSEEN_IMAGE, sumUsage, cleanUsage };'
+  const exported = 'return { sealV5, v5Headers, v5Request, v5Events, v5Status, readSSE, mergeV5Args, declaredTools, offeredOf, flatten, fitV5, v5Tokens, readV5, wholeOf, plainPrompt, traeV5LevelOf, toolSearchText, resolveDeclared, beijingClock, parseTraeV5Error, traeV5HttpFailure, traeV5WireEvents, traeV5SseResponse, TRAE_V5_OLD_IMAGE, TRAE_V5_UNSEEN_IMAGE, sumUsage, cleanUsage, traeV5Crc32, traeV5UploadImage, traeV5UploadImages, couldBecomeFabricatedToolRefusal };'
   return new Function(
     'createCipheriv', 'randomBytes', 'randomUUID', 'createHash3', 'createHash', 'LlmError8', 'httpErrorCode5', 'isTraeU002', 'traeAccessRejected', 'classifyTraeError',
     `${body}\n${exported}`
@@ -517,4 +518,133 @@ test('V5 v5Events flushes a short normal answer when tools are declared and hold
   const parts = longOut.filter((e) => e.event === 'output' && e.data.response).map((e) => e.data.response)
   assert.equal(parts.join(''), pieces.join(''))
   assert.ok(parts.length > 1, 'long prose should stream in multiple deltas')
+})
+
+test('V5 error mapping aligns V5_STALL, V5_OFF_TASK, V5_TOO_MANY_ROUNDS, 4026, and V5_COMPACTION_REQUIRED with DSH classifiers', async () => {
+  const h = v5HelpersPatched(120000)
+  const one = async function* (ev) { yield ev }
+
+  // V5_STALL -> TIMEOUT (504) with "timed out" wording so DSH retries as TIMEOUT instead of PI_AI_ERROR
+  await assert.rejects(async () => {
+    for await (const _ of h.traeV5WireEvents(one({ event: 'error', data: { code: 'V5_STALL', message: 'Trae CN v5 timed out with no progress for 120s' } }))) { /* ignore */ }
+  }, (err) => err.code === 'TIMEOUT' && err.status === 504 && /\btime(?:d)?\s*out\b/i.test(err.message))
+  assert.equal(h.v5Status('V5_STALL', 502), 504)
+  const stallHttp = h.traeV5HttpFailure({ status: 504, code: 'V5_STALL', message: 'made no progress' })
+  assert.equal(stallHttp.code, 'TIMEOUT')
+  assert.equal(stallHttp.status, 504)
+  assert.match(stallHttp.message, /\btime(?:d)?\s*out\b/i)
+
+  // V5_OFF_TASK and V5_TOO_MANY_ROUNDS -> retryable EMPTY_RESPONSE (502)
+  for (const code of ['V5_OFF_TASK', 'V5_TOO_MANY_ROUNDS']) {
+    await assert.rejects(async () => {
+      for await (const _ of h.traeV5WireEvents(one({ event: 'error', data: { code, message: 'discarded' } }))) { /* ignore */ }
+    }, (err) => err.code === 'EMPTY_RESPONSE' && err.status === 502 && /returned an empty response/i.test(err.message))
+  }
+
+  // 4026 and V5_COMPACTION_REQUIRED -> INVALID_REQUEST (400) with DSH context-overflow wording
+  for (const code of ['4026', 'V5_COMPACTION_REQUIRED']) {
+    await assert.rejects(async () => {
+      for await (const _ of h.traeV5WireEvents(one({ event: 'error', data: { code, message: 'no consumed history prefix' } }))) { /* ignore */ }
+    }, (err) => err.code === 'INVALID_REQUEST' && err.status === 400
+      && /maximum context length/i.test(err.message)
+      && /prompt is too long for this model/i.test(err.message))
+  }
+})
+
+test('V5 v5Events releases normal tool-bearing replies early (~80 chars) while still holding refusal candidates', async () => {
+  const { v5Events, v5Request, couldBecomeFabricatedToolRefusal } = v5HelpersPatched(120000)
+  const tools = [{ type: 'function', function: { name: 'Bash', description: 'run', parameters: { type: 'object', properties: { command: { type: 'string' } } } } }]
+  const req = { messages: [{ role: 'user', content: '解释一下这段架构' }], tools }
+  const v5 = v5Request(req, A, SITE, 'glm-5.2', { fn: 'solo_agent' })
+
+  assert.equal(couldBecomeFabricatedToolRefusal('这是一个正常的架构说明，首先请求会经过本地网关解析再转发到上游服务，整体链路非常清晰并且没有任何异常情况出现。'), false)
+  assert.equal(couldBecomeFabricatedToolRefusal("I can't do that: `user_input` isn't a real tool"), true)
+
+  // ~130-char normal prose (< 400 chars) should release once >= 80 chars and stream later deltas live
+  const chunks = [
+    '这是一个正常的架构说明，首先请求会经过本地网关解析再转发到上游服务，整体链路非常清晰，',
+    '核心数据流分为鉴权校验、请求加密封装与流式响应解包三个主要阶段，中间不引入额外阻塞，',
+    '所有有效内容都会按原顺序实时返回给调用方，',
+    '同时保持较低的首字延迟表现。',
+  ]
+  const body = makeBody([sseOf([
+    ...chunks.map((delta) => ({ event: 'output_text_delta', data: { delta } })),
+    { event: 'request_completion', data: { status: 'completed', finish_reason: 'stop' } },
+  ])])
+  const out = []
+  for await (const e of v5Events(body, { dev: A, site: SITE, v5, req, tools })) out.push(e)
+  const textEvents = out.filter((e) => e.event === 'output' && e.data.response).map((e) => e.data.response)
+  assert.equal(textEvents.join(''), chunks.join(''))
+  assert.ok(textEvents.length >= 2, `expected early streaming release (< 400 chars), got ${textEvents.length} chunk(s)`)
+})
+
+test('V5 native image upload: pure-JS CRC32 matches zlib, 3-step upload + rename + cache + graceful fallback', async () => {
+  const { traeV5Crc32, traeV5UploadImage, traeV5UploadImages } = v5HelpersPatched(120000)
+  // Verify pure-JS CRC32 matches Node built-in zlib.crc32 across diverse inputs
+  for (const buf of [Buffer.alloc(0), Buffer.from('hello world'), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0xff, 0x00, 0x7f]), Buffer.alloc(4096, 0xab)]) {
+    assert.equal(traeV5Crc32(buf), zlibCrc32(buf))
+  }
+
+  const pngBytes = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=', 'base64')
+  const expectedCrc = zlibCrc32(pngBytes).toString(16).padStart(8, '0')
+  const calls = []
+  const cache = new Map()
+  const fetchImpl = async (url, init) => {
+    calls.push({ url, method: init.method, headers: init.headers, body: init.body })
+    if (url.endsWith('/api/ide/v1/get_resource_upload_url')) {
+      return {
+        ok: true, status: 200,
+        async text() {
+          return JSON.stringify({
+            Result: {
+              session_key: 'sk-123',
+              store_infos: [{ store_uri: 'tos/img-1.png', auth: 'tos-auth-only' }],
+              upload_hosts: ['https://tos-upload.example.invalid'],
+            },
+          })
+        },
+      }
+    }
+    if (url === 'https://tos-upload.example.invalid/tos/img-1.png') {
+      return { ok: true, status: 200, body: { cancel: async () => {} }, async text() { return '{"code":2000}' } }
+    }
+    if (url.endsWith('/api/ide/v1/commit_resource_upload_result')) {
+      return {
+        ok: true, status: 200,
+        async text() {
+          return JSON.stringify({ Result: { items: [{ override_resource_id: 'img_renamed_001' }] } })
+        },
+      }
+    }
+    throw new Error('unexpected url: ' + url)
+  }
+
+  const id1 = await traeV5UploadImage(A, SITE, { data: pngBytes, mime: 'image/png' }, { fetchImpl, cache })
+  assert.equal(id1, 'img_renamed_001')
+  assert.equal(calls.length, 3)
+  // Step 1 uses account JWT
+  assert.equal(calls[0].headers.Authorization, `Cloud-IDE-JWT ${A.token}`)
+  assert.equal(calls[0].headers['X-Cloudide-Token'], A.token)
+  // Step 2 sends TOS auth + Content-CRC32, NEVER the account token
+  assert.equal(calls[1].method, 'PUT')
+  assert.equal(calls[1].headers.Authorization, 'tos-auth-only')
+  assert.equal(calls[1].headers['Content-CRC32'], expectedCrc)
+  assert.equal(calls[1].headers['Content-Type'], 'image/png')
+  assert.equal(calls[1].headers['X-Cloudide-Token'], undefined)
+  // Step 3 commits oids + session_key
+  const commitBody = JSON.parse(calls[2].body)
+  assert.deepEqual(commitBody.oids, ['tos/img-1.png'])
+  assert.equal(commitBody.session_key, 'sk-123')
+
+  // Second upload for same account hits cache with 0 network calls
+  const id2 = await traeV5UploadImage(A, SITE, { data: pngBytes, mime: 'image/png' }, { fetchImpl, cache })
+  assert.equal(id2, 'img_renamed_001')
+  assert.equal(calls.length, 3)
+
+  // Upload failure degrades gracefully in traeV5UploadImages (returns empty Map)
+  const degraded = await traeV5UploadImages(
+    A, SITE, [{ data: pngBytes, mime: 'image/png' }],
+    { fetchImpl: async () => ({ ok: false, status: 503, async text() { return 'down' } }), cache: new Map() }
+  )
+  assert.equal(degraded.size, 0)
 })

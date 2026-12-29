@@ -287,25 +287,31 @@ class ProtectionRoutingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(closed,['response','client'])
 
     async def test_plugin_connection_is_closed_if_cancelled_before_headers(self):
+        """单请求在响应头到达前被取消时，必须正常传播取消且不关闭共享连接池。"""
         from unittest.mock import patch
         from plugin_gateway import PluginGateway
         began,closed=anyio.Event(),anyio.Event()
         class Client:
+            is_closed = False
             def build_request(self,*args,**kwargs):return object()
             async def send(self,*args,**kwargs):
                 began.set()
                 await anyio.sleep_forever()
             async def aclose(self):
                 await anyio.lowlevel.checkpoint()
+                self.is_closed = True
                 closed.set()
-        with patch('plugin_gateway.httpx.AsyncClient',return_value=Client()):
+        shared = Client()
+        with patch('plugin_gateway.httpx.AsyncClient',return_value=shared):
+            gw = PluginGateway(key='test-only')
             async with anyio.create_task_group() as tasks:
                 async def call():
-                    await PluginGateway(key='test-only').chat({},stream=True)
+                    await gw.chat({},stream=True)
                 tasks.start_soon(call)
                 await began.wait()
                 tasks.cancel_scope.cancel()
-        self.assertTrue(closed.is_set())
+        self.assertFalse(closed.is_set(), 'cancelling one request must not close the shared httpx pool')
+        self.assertIs(gw._client, shared)
 
     async def test_upstream_rejection_stops_before_switching_accounts(self):
         from account_manager import AccountManager

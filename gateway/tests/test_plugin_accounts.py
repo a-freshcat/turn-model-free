@@ -764,5 +764,45 @@ class BridgeDoesNotHijackGatewayPortTests(unittest.TestCase):
         self.assertIn("attachments unavailable", script)
 
 
+class PluginGatewayCancelIsolationTests(unittest.IsolatedAsyncioTestCase):
+    """单请求取消时不得关闭共享连接池（避免连带杀掉其他并发会话）。"""
+
+    async def test_cancelled_chat_keeps_shared_client_alive_for_sibling_requests(self):
+        import asyncio
+        import httpx
+        from plugin_gateway import PluginGateway
+
+        slow_started = asyncio.Event()
+
+        class _Transport(httpx.AsyncBaseTransport):
+            async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+                payload = __import__("json").loads(request.content.decode("utf-8"))
+                if payload.get("model") == "trae/slow":
+                    slow_started.set()
+                    await asyncio.sleep(10)
+                return httpx.Response(200, json={"id": "ok", "choices": []})
+
+        gw = PluginGateway(host="127.0.0.1", port=18326, key="a" * 43)
+        gw._client = httpx.AsyncClient(transport=_Transport())
+        shared_client = gw._client
+        try:
+            slow_task = asyncio.create_task(gw.chat({"model": "trae/slow", "messages": []}, stream=True))
+            await asyncio.wait_for(slow_started.wait(), timeout=2.0)
+            slow_task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await slow_task
+
+            # 共享连接池必须仍然存活且未被清空，其他并发请求可正常完成。
+            self.assertIs(gw._client, shared_client)
+            self.assertFalse(shared_client.is_closed)
+            resp = await gw.chat({"model": "trae/fast", "messages": []}, stream=False)
+            try:
+                self.assertEqual(resp.status_code, 200)
+            finally:
+                await resp.aclose()
+        finally:
+            await gw.aclose()
+
+
 if __name__ == "__main__":
     unittest.main()

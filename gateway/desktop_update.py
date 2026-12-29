@@ -15,7 +15,39 @@ import zipfile
 MAX_ARCHIVE = 64 * 1024 * 1024
 MAX_EXTRACTED = 192 * 1024 * 1024
 RESULT_FILE = ".gateway-update-result.json"
+STAGE_PREFIX = ".gateway-update-"
 session = None
+
+
+def cleanup_stale_stages(root: Path, *, max_age_seconds: float = 60.0) -> int:
+    """Remove leftover `.gateway-update-*` staging directories after a healthy start.
+
+    Skips non-directories (such as `.gateway-update-result.json`), symlinks, and
+    recently modified staging directories so an active updater worker is never
+    disturbed. Per-directory I/O errors are ignored so startup is never blocked.
+    """
+    root = Path(root)
+    if not root.is_dir():
+        return 0
+    now = time.time()
+    removed = 0
+    try:
+        entries = list(root.iterdir())
+    except OSError:
+        return 0
+    for entry in entries:
+        if not entry.name.startswith(STAGE_PREFIX):
+            continue
+        try:
+            if entry.is_symlink() or not entry.is_dir():
+                continue
+            if max_age_seconds > 0 and (now - entry.stat().st_mtime) < max_age_seconds:
+                continue
+            shutil.rmtree(entry)
+            removed += 1
+        except OSError:
+            continue
+    return removed
 
 
 class DesktopSession:

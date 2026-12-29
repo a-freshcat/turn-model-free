@@ -1,5 +1,26 @@
 # 版本变更
 
+## v1.7.4 — 2026-12-29
+
+### TRAE 国内版 V5 原生识图
+
+- **接通 TRAE CN V5 原生图片上传协议**：当模型在远端目录声明 `multimodal: true` 且消息含图片附件时，自动执行 3 步原生上传流程（`POST /api/ide/v1/get_resource_upload_url` → `PUT` 对象存储 + 纯 JS IEEE CRC32 校验 → `POST /api/ide/v1/commit_resource_upload_result`，兼容 `override_resource_id` 重命名），将返回的 `image_id` 随请求写入 `user_message.messages`（文本中以 `[Image #N]` 引用）。
+- **按账号 SHA-256 缓存与优雅降级**：上传结果按账号 + 图片摘要缓存 1 小时（最多 500 条），同一会话多轮工具调用及同号重试不重复上传，换号时自动按新账号上传；若对象存储异常或超时（非主动取消），自动降级为 `[an image, which this model can't see]` 占位继续完成对话，不中断整轮请求。
+
+### 稳定性与流式体验优化
+
+- **消除 V5 思考后重试的块索引冲突与级联放大**：`TraeAdapter.streamV5` 现在追踪 `emittedContent`，仅在尚未向下游吐出任何内容块时允许流内静默换号/重试；若已输出思考块并耗尽轮内 `THOUGHT_ROUNDS`（4 次），不再流内重启 `consumeSse`（避免发出未闭合的重复 `block-start(index: 0)` 及 3×4=12 次级联请求），而是直接抛出 `EMPTY_RESPONSE` 交由外层干净重启。
+- **修复单请求取消误杀共享连接池**：移除 `PluginGateway.chat()` 在响应头到达前被取消时的 `await self.aclose()`，避免取消单个会话时关闭全局持久 `httpx.AsyncClient` 连带中断其他并发请求。
+- **对齐 V5 错误码与 DSH 分类器**：`V5_STALL` 映射为 `TIMEOUT`（504，含 `timed out` 文案）；`V5_OFF_TASK` 与 `V5_TOO_MANY_ROUNDS` 映射为可重试的 `EMPTY_RESPONSE`（502）；`4026` 与 `V5_COMPACTION_REQUIRED` 附带 `prompt is too long for this model (maximum context length exceeded)`，让 DSH 正确触发自动上下文压缩。
+- **修复 TRAE 缓存命中 Token 透传**：`TraeAdapter.consumeSse` 正确映射 `cache_read_input_tokens` / `cached_tokens` / `prompt_cache_hit_tokens` 与 `cache_creation_input_tokens`，并按 `toOpenAiUsage` 约定扣减未命中输入数，避免缓存统计丢失或总 Token 双倍计数。
+- **降低带工具请求首字延迟（TTFT）**：`v5Events` 新增 `couldBecomeFabricatedToolRefusal()` 启发式判断，普通不含拒绝/工具策略关键词的回复在累积满 80 字符即提前放行实时流式输出（原为固定缓冲 400 字符），疑似伪造工具拒答仍保留 400 字符拦截。
+- **SSE 空闲 `: keepalive` 心跳**：`toOpenAiSse` 增加默认 15 秒的 SSE 注释心跳（可通过 `DSH_SSE_KEEPALIVE_MS` 调整，`0` 关闭），防止慢思考停顿触发客户端或代理空闲断连。
+- **自动清理历史更新暂存目录**：桌面端健康启动后自动清理超过 60 秒的残留 `.gateway-update-*` 目录（跳过 `.gateway-update-result.json` 与符号链接），释放更新残留磁盘空间。
+
+### 回归测试
+
+- 扩充 `trae-v5-core.test.mjs`、`trae-v5-adapter.test.mjs`、`test_plugin_accounts.py`、`test_desktop_update.py`，覆盖 V5 原生识图上传/缓存/降级、纯思考重试无重复 `block-start`、DSH 错误分类对齐、缓存 Token 无双倍计数、80 字符提前流式放行、SSE 心跳、并发取消连接池隔离与旧暂存目录清理。
+
 ## v1.7.3 — 2026-12-29
 
 ### 重要：旧版 TRAE 旧接口已失效

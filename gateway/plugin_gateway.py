@@ -239,10 +239,10 @@ class PluginGateway:
                     f"插件网关 {request.url.host}:{request.url.port} 通信中断"
                     f"（{type(exc).__name__}，请求体 {len(request.content)} 字节）。"
                     "请重试，若长会话反复失败，请压缩上下文或减少图片附件。") from None
-            except BaseException:
-                # 响应头到达前被取消（如暂停/客户端断开）时立即关闭底层连接，避免悬挂。
-                await self.aclose()
-                raise
+            # 注意：单请求被取消（CancelledError）时绝不能调用 self.aclose()！
+            # self._client 是所有并发会话共享的持久连接池，httpx/httpcore 会在
+            # send() 取消时自行释放该请求对应的单条连接；关闭整个 client 会连带
+            # 杀掉其他正在流式传输的并发会话。
         return _OwnedResponse(response)
 
 

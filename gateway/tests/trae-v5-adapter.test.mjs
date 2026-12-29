@@ -439,7 +439,7 @@ test('adapter.stream V5 isolates credentials across concurrent calls on the same
   assert.equal(continuationAuths.get('ctx-b'), 'Cloud-IDE-JWT jwt-concurrent-b')
 })
 
-test('adapter.stream V5 treats reasoning-only turns as empty completions (rotates / retries / EMPTY_RESPONSE)', async () => {
+test('adapter.stream V5 rotates cleanly when nothing was emitted, and avoids duplicate block-start / 12-call cascade after reasoning was emitted', async () => {
   const prevDelay = process.env.DSH_TRAE_V5_EMPTY_RETRY_MS
   process.env.DSH_TRAE_V5_EMPTY_RETRY_MS = '1'
   try {
@@ -447,7 +447,6 @@ test('adapter.stream V5 treats reasoning-only turns as empty completions (rotate
       { entry: { id: 'trae-a' }, credential: { access_token: 'jwt-a', uid: 'u-a', device_id: '123456789012345', machine_id: 'aa'.repeat(32) } },
       { entry: { id: 'trae-b' }, credential: { access_token: 'jwt-b', uid: 'u-b', device_id: '223456789012345', machine_id: 'bb'.repeat(32) } },
     ]
-    const sentAuths = []
     const accountPool = {
       async findAccountIdByCredential(_provider, token) {
         return accounts.find((a) => a.credential.access_token === token)?.entry.id ?? ''
@@ -457,43 +456,58 @@ test('adapter.stream V5 treats reasoning-only turns as empty completions (rotate
       },
       async updateModelRateLimit() {},
     }
+    const emptyNoOutput = () => makeSseResponse([sse([
+      { event: 'context_config', data: { context_id: 'ctx-empty' } },
+      { event: 'request_completion', data: { status: 'completed', finish_reason: 'stop' } },
+    ])])
     const reasoningOnly = (ctx) => makeSseResponse([sse([
       { event: 'context_config', data: { context_id: ctx } },
       { event: 'reasoning_delta', data: { delta: 'thinking only' } },
       { event: 'request_completion', data: { status: 'completed', finish_reason: 'stop' } },
     ])])
 
-    // 1) Account A only reasons; the adapter rotates to B and recovers with a real answer.
-    const fetchImpl = async (_url, init) => {
+    // 1) Account A completes with ZERO emitted chunks: adapter rotates silently to B
+    //    and yields strictly unique block-start indices with no unclosed blocks.
+    const sentAuths = []
+    const fetchSilentRotate = async (_url, init) => {
       const auth = init.headers.get('Authorization')
       sentAuths.push(auth)
-      if (auth === 'Cloud-IDE-JWT jwt-a') return reasoningOnly('ctx-a')
+      if (auth === 'Cloud-IDE-JWT jwt-a') return emptyNoOutput()
       return makeSseResponse([sse([
-        { event: 'output_text_delta', data: { delta: 'recovered from reasoning-only' } },
+        { event: 'output_text_delta', data: { delta: 'recovered cleanly on B' } },
         { event: 'request_completion', data: { status: 'completed', finish_reason: 'stop' } },
       ])])
     }
-    const { adapter } = buildHarness({ fetchImpl, accountPool, resolveCredential: async () => accounts[0].credential })
+    const { adapter } = buildHarness({ fetchImpl: fetchSilentRotate, accountPool, resolveCredential: async () => accounts[0].credential })
     const chunks = await collect(adapter, { model: 'deepseek-v4.1-flash-1214', messages: [{ role: 'user', content: 'hi' }] })
     assert.deepEqual(sentAuths, ['Cloud-IDE-JWT jwt-a', 'Cloud-IDE-JWT jwt-b'])
-    assert.equal(chunks.filter((c) => c.type === 'text-delta').map((c) => c.text).join(''), 'recovered from reasoning-only')
+    const startIndices = chunks.filter((c) => c.type === 'block-start').map((c) => c.index)
+    assert.equal(new Set(startIndices).size, startIndices.length, 'block-start indices must never collide')
+    assert.equal(chunks.filter((c) => c.type === 'text-delta').map((c) => c.text).join(''), 'recovered cleanly on B')
     assert.deepEqual(chunks.find((c) => c.type === 'finish')?.reason, { kind: 'stop' })
 
-    // 2) Every attempt is reasoning-only on a single account: retried twice, then EMPTY_RESPONSE.
+    // 2) Account A streams reasoning and exhausts THOUGHT_ROUNDS (1 open + 3 continuations = 4 calls):
+    //    because reasoning chunks were already yielded (emittedContent === true), streamV5 must NOT
+    //    restart consumeSse (which would emit a duplicate block-start(index: 0) and cascade to 12 calls).
+    //    Instead it surfaces EMPTY_RESPONSE immediately for DSH's outer retry layer.
     let calls = 0
+    const streamed = []
     const { adapter: a2 } = buildHarness({
+      accountPool,
+      resolveCredential: async () => accounts[0].credential,
       fetchImpl: async () => { calls += 1; return reasoningOnly(`ctx-${calls}`) },
     })
     let thrown = null
     try {
-      await collect(a2, { model: 'deepseek-v4.1-flash-1214', messages: [{ role: 'user', content: 'hi' }] })
+      for await (const c of a2.stream({ model: 'deepseek-v4.1-flash-1214', messages: [{ role: 'user', content: 'hi' }] })) {
+        streamed.push(c)
+      }
     } catch (err) {
       thrown = err
     }
-    // Each outer attempt lets v5Events re-ask inside the same turn up to
-    // THOUGHT_ROUNDS (3) times: 1 open + 3 continuations = 4 upstream calls,
-    // and the adapter makes 3 outer attempts (initial + 2 retries).
-    assert.equal(calls, 12, 'three outer attempts, each with the in-turn reasoning retries')
+    assert.equal(calls, 4, 'only 1 outer attempt (1 open + 3 in-turn THOUGHT_ROUNDS), no 12-call cascade')
+    const rStarts = streamed.filter((c) => c.type === 'block-start').map((c) => c.index)
+    assert.equal(new Set(rStarts).size, rStarts.length, 'must never emit duplicate block-start(index: 0)')
     assert.ok(thrown, 'reasoning-only turns must not finish as a successful stop')
     assert.equal(thrown.code, 'EMPTY_RESPONSE')
     assert.equal(thrown.status, 502)
@@ -501,5 +515,137 @@ test('adapter.stream V5 treats reasoning-only turns as empty completions (rotate
   } finally {
     if (prevDelay === undefined) delete process.env.DSH_TRAE_V5_EMPTY_RETRY_MS
     else process.env.DSH_TRAE_V5_EMPTY_RETRY_MS = prevDelay
+  }
+})
+
+test('adapter.stream V5 uploads images natively for multimodal models, caches per account, and falls back cleanly on upload error', async () => {
+  const pngB64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII='
+  const dataUrl = `data:image/png;base64,${pngB64}`
+  const credOk = { access_token: 'jwt-img-ok', uid: 'uid-img-ok', device_id: '123456789012345', machine_id: 'cd'.repeat(32) }
+  let uploadUrlCalls = 0
+  let putCalls = 0
+  const openedBodies = []
+  const fetchImpl = async (url, init) => {
+    if (url.endsWith('/api/ide/v1/get_resource_upload_url')) {
+      uploadUrlCalls += 1
+      return {
+        ok: true, status: 200,
+        async text() {
+          return JSON.stringify({
+            session_key: 'sk-img',
+            store_infos: [{ store_uri: 'store/pic-1.png', auth: 'tos-key' }],
+            upload_hosts: ['https://tos.example.invalid'],
+          })
+        },
+      }
+    }
+    if (url === 'https://tos.example.invalid/store/pic-1.png') {
+      putCalls += 1
+      return { ok: true, status: 200, body: { cancel: async () => {} }, async text() { return '{"code":2000}' } }
+    }
+    if (url.endsWith('/api/ide/v1/commit_resource_upload_result')) {
+      return { ok: true, status: 200, async text() { return JSON.stringify({ Result: { success_oids: ['store/pic-1.png'] } }) } }
+    }
+    openedBodies.push(JSON.parse(unseal(init.body, init.headers.get('x-request-pin'), init.headers.get('x-requested-at'))))
+    return makeSseResponse([sse([
+      { event: 'output_text_delta', data: { delta: '这是一张蓝色图片' } },
+      { event: 'request_completion', data: { status: 'completed', finish_reason: 'stop' } },
+    ])])
+  }
+  const { adapter } = buildHarness({ fetchImpl, resolveCredential: async () => credOk })
+  adapter.remoteMeta.set('doubao-seed-1.8', { id: 'doubao-seed-1.8', name: 'Doubao Seed 1.8', multimodal: true })
+
+  const msg = [{ role: 'user', content: [{ type: 'text', text: '看看这张图' }, { type: 'image_url', image_url: { url: dataUrl } }] }]
+  const chunks1 = await collect(adapter, { model: 'doubao-seed-1.8', messages: msg })
+  assert.equal(uploadUrlCalls, 1)
+  assert.equal(putCalls, 1)
+  assert.equal(chunks1.filter((c) => c.type === 'text-delta').map((c) => c.text).join(''), '这是一张蓝色图片')
+  assert.deepEqual(openedBodies[0].input.user_message.messages.slice(1), [{ type: 'image', image_id: 'store/pic-1.png' }])
+  assert.match(openedBodies[0].input.user_message.messages[0].text_content, /\[Image #1\]/)
+
+  // Second turn with same image & account hits upload cache (no new upload HTTP calls)
+  await collect(adapter, { model: 'doubao-seed-1.8', messages: msg })
+  assert.equal(uploadUrlCalls, 1)
+  assert.equal(putCalls, 1)
+
+  // Upload 503 for another account degrades gracefully to unseen placeholder without failing the turn
+  const credFail = { access_token: 'jwt-img-fail', uid: 'uid-img-fail', device_id: '123456789012345', machine_id: 'ef'.repeat(32) }
+  const degradedBodies = []
+  const { adapter: adapterDegraded } = buildHarness({
+    resolveCredential: async () => credFail,
+    fetchImpl: async (url, init) => {
+      if (url.includes('/api/ide/v1/')) return { ok: false, status: 503, async text() { return 'unavailable' } }
+      degradedBodies.push(JSON.parse(unseal(init.body, init.headers.get('x-request-pin'), init.headers.get('x-requested-at'))))
+      return makeSseResponse([sse([
+        { event: 'output_text_delta', data: { delta: '我看不到图片' } },
+        { event: 'request_completion', data: { status: 'completed', finish_reason: 'stop' } },
+      ])])
+    },
+  })
+  adapterDegraded.remoteMeta.set('doubao-seed-1.8', { id: 'doubao-seed-1.8', name: 'Doubao Seed 1.8', multimodal: true })
+  const chunks2 = await collect(adapterDegraded, { model: 'doubao-seed-1.8', messages: msg })
+  assert.equal(chunks2.filter((c) => c.type === 'text-delta').map((c) => c.text).join(''), '我看不到图片')
+  assert.equal(degradedBodies[0].input.user_message.messages.length, 1)
+  assert.match(degradedBodies[0].input.user_message.messages[0].text_content, /can't see/i)
+})
+
+test('adapter.consumeSse preserves cache_read/cache_creation tokens without double-counting in toOpenAiUsage', async () => {
+  const fetchImpl = async () => makeSseResponse([sse([
+    { event: 'output_text_delta', data: { delta: 'cached ok' } },
+    { event: 'token_usage', data: { prompt_tokens: 4122, completion_tokens: 63, cache_read_input_tokens: 4096, cache_creation_input_tokens: 16, reasoning_tokens: 20 } },
+    { event: 'request_completion', data: { status: 'completed', finish_reason: 'stop' } },
+  ])])
+  const { adapter } = buildHarness({ fetchImpl })
+  const chunks = await collect(adapter, { model: 'glm-5.2', messages: [{ role: 'user', content: 'hi' }] })
+  const usageChunk = chunks.find((c) => c.type === 'usage')
+  assert.ok(usageChunk)
+  assert.deepEqual(usageChunk.usage, {
+    inputTokens: 10,
+    outputTokens: 63,
+    cacheReadTokens: 4096,
+    cacheWriteTokens: 16,
+    reasoningTokens: 20,
+  })
+  // Verify toOpenAiUsage reconstructs prompt_tokens = 4122 (no double counting!)
+  const section = (start, end) => pack.slice(pack.indexOf(start), pack.indexOf(end, pack.indexOf(start)))
+  const { toOpenAiUsage } = new Function([
+    section('// vendor/channel-pack/src/openai-gateway/usage.ts', '// vendor/channel-pack/src/openai-gateway/stream.ts'),
+    'return { toOpenAiUsage }',
+  ].join('\n'))()
+  const normalized = toOpenAiUsage(usageChunk.usage)
+  assert.equal(normalized.inputTokens, 4122)
+  assert.equal(normalized.outputTokens, 63)
+  assert.equal(normalized.totalTokens, 4185)
+  assert.equal(normalized.cachedTokens, 4096)
+  assert.equal(normalized.reasoningTokens, 20)
+})
+
+test('toOpenAiSse emits : keepalive comments during slow thinking pauses without dropping chunks', async () => {
+  const prev = process.env.DSH_SSE_KEEPALIVE_MS
+  process.env.DSH_SSE_KEEPALIVE_MS = '25'
+  try {
+    const section = (start, end) => pack.slice(pack.indexOf(start), pack.indexOf(end, pack.indexOf(start)))
+    const { toOpenAiSse } = new Function([
+      section('var OpenAiGatewayError = class', 'function normalizeMaxTokens('),
+      section('var MISSING_MODEL_PATTERNS =', 'function findCaseInsensitiveSuggestion('),
+      section('// vendor/channel-pack/src/openai-gateway/usage.ts', '// vendor/channel-pack/src/openai-gateway/responses.ts'),
+      'return { toOpenAiSse }',
+    ].join('\n'))()
+    async function* slowChunks() {
+      await new Promise((r) => setTimeout(r, 90))
+      yield { type: 'text-delta', text: 'after pause' }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    }
+    const frames = []
+    for await (const frame of toOpenAiSse(slowChunks(), 'req-ka', 'trae/glm-5.2')) frames.push(frame)
+    const keepalives = frames.filter((f) => f === ': keepalive\n\n')
+    assert.ok(keepalives.length >= 1, `expected >= 1 keepalive comment, got ${keepalives.length}`)
+    const dataFrames = frames.filter((f) => f.startsWith('data: ') && f !== 'data: [DONE]\n\n').map((f) => JSON.parse(f.slice(6)))
+    assert.equal(dataFrames[0].choices[0].delta.content, 'after pause')
+    assert.equal(dataFrames[1].choices[0].finish_reason, 'stop')
+    assert.equal(frames.at(-1), 'data: [DONE]\n\n')
+  } finally {
+    if (prev === undefined) delete process.env.DSH_SSE_KEEPALIVE_MS
+    else process.env.DSH_SSE_KEEPALIVE_MS = prev
   }
 })

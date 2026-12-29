@@ -1,12 +1,14 @@
 import asyncio
+import os
 from pathlib import Path
 import tempfile
+import time
 import unittest
 import zipfile
 
 import httpx
 
-from desktop_update import apply_install, stage_install
+from desktop_update import apply_install, cleanup_stale_stages, stage_install
 import web_api
 
 
@@ -67,3 +69,31 @@ class DesktopUpdateTests(unittest.TestCase):
                 self.assertEqual(assets, {})
 
         asyncio.run(run())
+
+    def test_cleanup_stale_stages_removes_old_dirs_and_preserves_fresh_and_files(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            stale = root / ".gateway-update-stale1"
+            stale.mkdir()
+            (stale / "payload.bin").write_bytes(b"123456")
+            old_ts = time.time() - 3600
+            os.utime(stale, (old_ts, old_ts))
+
+            fresh = root / ".gateway-update-fresh1"
+            fresh.mkdir()
+            (fresh / "worker.py").write_text("print('hi')", encoding="ascii")
+
+            result_file = root / ".gateway-update-result.json"
+            result_file.write_text('{"version":"1.7.3","status":"success"}', encoding="ascii")
+            os.utime(result_file, (old_ts, old_ts))
+
+            other_dir = root / "web"
+            other_dir.mkdir()
+            os.utime(other_dir, (old_ts, old_ts))
+
+            removed = cleanup_stale_stages(root, max_age_seconds=60.0)
+            self.assertEqual(removed, 1)
+            self.assertFalse(stale.exists())
+            self.assertTrue(fresh.exists())
+            self.assertTrue(result_file.exists())
+            self.assertTrue(other_dir.exists())
