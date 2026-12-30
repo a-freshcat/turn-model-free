@@ -344,13 +344,30 @@ const hash = process.env.POLL_TEST_HASH || ''
 const desktop = process.env.POLL_TEST_DESKTOP === '1'
 const location = { origin: 'http://127.0.0.1:8199', pathname: '/', search: desktop ? '?desktop=1' : '', hash }
 const bodyClasses = new Set()
+const htmlSource = readFileSync(join(ROOT, 'web', 'console.html'), 'utf8')
+const railItems = [...htmlSource.matchAll(/<button\b[^>]*class="rail-item[^"]*"[^>]*data-view="([^"]+)"/g)]
+  .map(([, view]) => {
+    const el = makeElement(`rail-${view}`)
+    el.dataset.view = view
+    return el
+  })
+const viewSections = [...htmlSource.matchAll(/<section\b[^>]*class="view"[^>]*id="([^"]+)"/g)]
+  .map(([, id]) => {
+    const el = elementFor(id)
+    el.hidden = id !== 'view-pool'
+    return el
+  })
 const documentStub = {
   title: '',
   hidden: false,
   body: { dataset: {}, classList: bodyClasses },
   getElementById: elementFor,
   querySelector: elementFor,
-  querySelectorAll: () => [],
+  querySelectorAll(selector) {
+    if (selector === '.rail-item') return railItems
+    if (selector === '.view') return viewSections
+    return []
+  },
   addEventListener(type, handler) { (this.listeners[type] ||= []).push(handler) },
   listeners: {},
 }
@@ -724,6 +741,19 @@ await new Promise(resolve => setImmediate(resolve))
 check('网关密钥真失效时弹出重新输入网关遮罩', elementFor('connect-scrim').hidden, false)
 sessionExpired = false
 rejectSessionKey = false
+
+/* 调用保护页签（console.html 中 data-view="logs" / #view-logs）点击后必须渲染真实保护状态，
+   绝不能因为视图名与 renderActiveView 分支不一致而永远停在静态占位「正在读取保护状态…」。 */
+const guardRail = railItems.find(item => item.dataset.view === 'logs')
+ok('console.html 中存在调用保护导航项（data-view="logs"）与对应视图容器',
+  Boolean(guardRail) && viewSections.some(sec => sec.id === 'view-logs'))
+elementFor('guard-host').innerHTML = '<div class="notice">正在读取保护状态…</div>'
+guardRail?.listeners.click?.forEach(handler => handler())
+ok('切到调用保护页签后渲染出真实保护状态，不再停在加载占位',
+  !elementFor('guard-host').innerHTML.includes('正在读取保护状态')
+  && elementFor('guard-host').innerHTML.includes('20 次/分')
+  && elementFor('guard-host').innerHTML.includes('正常'))
+check('正常状态下「检查后恢复」按钮保持隐藏', elementFor('guard-resume').hidden, true)
 
 console.log('')
 if (failures.length) {

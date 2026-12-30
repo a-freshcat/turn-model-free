@@ -16,6 +16,7 @@
 - **降低带工具请求首字延迟（TTFT）**：`v5Events` 新增 `couldBecomeFabricatedToolRefusal()` 启发式判断，普通不含拒绝/工具策略关键词的回复在累积满 80 字符即提前放行实时流式输出（原为固定缓冲 400 字符），疑似伪造工具拒答仍保留 400 字符拦截。
 - **SSE 空闲 `: keepalive` 心跳**：`toOpenAiSse` 增加默认 15 秒的 SSE 注释心跳（可通过 `DSH_SSE_KEEPALIVE_MS` 调整，`0` 关闭），防止慢思考停顿触发客户端或代理空闲断连。
 - **自动清理历史更新暂存目录**：桌面端健康启动后自动清理超过 60 秒的残留 `.gateway-update-*` 目录（跳过 `.gateway-update-result.json` 与符号链接），释放更新残留磁盘空间。
+- **修复控制台「调用保护」页签一直停在“正在读取保护状态…”的问题**：`console.html` 中「调用保护」导航项使用 `data-view="logs"` / `#view-logs`，而 `console.mjs` 的 `renderActiveView()` 仅匹配 `'guard'` 导致 `renderGuard()` 从未被调用；现已兼容 `'logs'` 与 `'guard'` 并补充回归测试。
 
 ### 回归测试
 

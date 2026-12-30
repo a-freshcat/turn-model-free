@@ -1031,7 +1031,7 @@ function renderActiveView(view = currentView) {
     renderChannels()
   } else if (view === 'models') {
     renderModels()
-  } else if (view === 'guard') {
+  } else if (view === 'logs' || view === 'guard') {
     renderGuard()
   } else if (view === 'settings') {
     renderSettings()
@@ -1683,6 +1683,7 @@ async function loadInner({ cold, credits }) {
     connected = false
     renderStatus()
     renderPollNote()
+    if (currentView === 'logs' || currentView === 'guard') renderGuard()
     const host = $('roster-host')
     if (error.status === 401) {
       host.innerHTML = `<div class="notice bad"><b>未连接本机网关</b>当前窗口没有有效会话，输入网关密钥后即可读取真实号池。</div>`
