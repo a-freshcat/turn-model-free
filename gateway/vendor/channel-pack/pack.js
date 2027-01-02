@@ -40199,6 +40199,13 @@ function fitV5(messages, sees, imageIds, tools) {
   return { ...out, system: "", prompt: TRAE_V5_CUT_START + tailOf(wholeOf(out), budget - 20) };
 }
 
+var TRAE_V5_TOOL_LIST = ["ToolSearch", "DeferExecuteTool", ...Array.from({ length: 14 }, (_, i) => `__trae_client_tool_slot_${i}`)];
+var TRAE_V5_SLOT_CALL = /^(?:client_)?__trae_client_tool_slot_\d+$/;
+function isTraeV5Slot(name, tools) {
+  const key = String(name ?? "").trim();
+  return key.length > 0 && TRAE_V5_SLOT_CALL.test(key) && !(tools && tools.has(key));
+}
+
 function v5Request(req, a, site, model, { effort = "", sees = true, imageIds = null, log = null, fn = "", enterprise = null } = {}) {
   const tools = declaredTools(req);
   const asked = fitV5(req?.messages, sees, imageIds, tools);
@@ -40248,8 +40255,12 @@ function v5Request(req, a, site, model, { effort = "", sees = true, imageIds = n
   });
   rc.variables = JSON.stringify(v);
   const cap = t.run_context.capabilities;
+  // Trae CN's v5 entry check refuses available_tool_list shorter than 10 entries
+  // with 4011 access_rejected [U002] (Magpie 0.2.121 / PR #3180). Always send 16
+  // slots (ToolSearch + DeferExecuteTool + 14 bare placeholder names); real client
+  // tools ride only in mcp_tool_names / mcp_tools, and placeholder calls are dropped.
+  cap.available_tool_list = TRAE_V5_TOOL_LIST;
   if (tools.size) {
-    cap.available_tool_list = ["ToolSearch", "DeferExecuteTool"];
     cap.mcp_tool_names = { client: [...tools.keys()] };
     cap.mcp_tools = [{
       server_name: "client", server_label: null, description: null, defer_loading_server_name: "client",
@@ -40259,7 +40270,6 @@ function v5Request(req, a, site, model, { effort = "", sees = true, imageIds = n
       })),
     }];
   } else {
-    cap.available_tool_list = [];
     cap.mcp_tool_names = {};
     cap.mcp_tools = [];
   }
@@ -40393,15 +40403,22 @@ function cleanUsage(u) {
   return out;
 }
 
-function mergeV5Value(dst, src) {
-  for (const [k, v] of Object.entries(src)) {
-    const cur = dst[k];
-    if (typeof v === "string") dst[k] = typeof cur === "string" && cur ? (v.startsWith(cur) ? v : cur + v) : v;
-    else if (v && typeof v === "object" && !Array.isArray(v))
-      dst[k] = mergeV5Value(cur && typeof cur === "object" && !Array.isArray(cur) ? cur : {}, v);
-    else dst[k] = v;
+// Merge streamed v5 JSON argument fragments at any depth, including sparse
+// arrays (elements already sent arrive as {} placeholders before newer items).
+function mergeV5Value(cur, v) {
+  if (typeof v === "string") return typeof cur === "string" && cur && !v.startsWith(cur) ? cur + v : v;
+  if (Array.isArray(v)) {
+    const next = Array.isArray(cur) ? cur.slice() : [];
+    v.forEach((item, i) => { next[i] = mergeV5Value(next[i], item); });
+    return next;
   }
-  return dst;
+  if (v && typeof v === "object") {
+    if (!Object.keys(v).length && cur !== void 0) return cur;
+    const next = cur && typeof cur === "object" && !Array.isArray(cur) ? { ...cur } : {};
+    for (const [k, item] of Object.entries(v)) next[k] = mergeV5Value(next[k], item);
+    return next;
+  }
+  return v === null && cur !== void 0 ? cur : v;
 }
 function mergeV5Args(pieces) {
   try {
@@ -40633,13 +40650,15 @@ async function* v5Events(body, { dev, site, v5, req, tools: reqTools = [], signa
     const parsed = [...calls.values()].filter((c) => c.name).map((c) => ({
       id: c.id, name: c.name, target: c.target, args: mergeV5Args(c.pieces),
     }));
+    // Drop bare calls to padded placeholder slots (__trae_client_tool_slot_N).
+    const activeParsed = parsed.filter((c) => !isTraeV5Slot(c.name, tools));
     const isReal = (c) => {
       if (c.name === "DeferExecuteTool") return true;
       if (c.name === "ToolSearch") return false;
       return tools.has(c.name) || [...tools.keys()].some((n) => n.toLowerCase() === c.name.toLowerCase());
     };
-    const real = parsed.filter(isReal);
-    const searches = parsed.filter((c) => c.name === "ToolSearch");
+    const real = activeParsed.filter(isReal);
+    const searches = activeParsed.filter((c) => c.name === "ToolSearch");
     if (finish === "tool_calls" && searches.length && !real.length) {
       const results = searches.map((c) => {
         const a = c.args && typeof c.args === "object" ? c.args : {};
@@ -40682,10 +40701,10 @@ async function* v5Events(body, { dev, site, v5, req, tools: reqTools = [], signa
       resp = res;
       continue;
     }
-    if (finish === "tool_calls" && parsed.length && !real.length) {
+    if (finish === "tool_calls" && activeParsed.length && !real.length) {
       const heldBeforeError = takeHeldText();
       if (heldBeforeError) yield { event: "output", data: { response: heldBeforeError } };
-      const names = parsed.map((c) => c.name).join(", ");
+      const names = activeParsed.map((c) => c.name).join(", ");
       yield { event: "error", data: { code: null, message: `Trae CN v5 called a tool this client did not declare: ${names}` } };
       return;
     }
@@ -40740,7 +40759,8 @@ async function* v5Events(body, { dev, site, v5, req, tools: reqTools = [], signa
       return;
     }
     if (real.length) {
-      const tcs = real.map((c, i) => {
+      const tcs = [];
+      for (const c of real) {
         let name = c.name;
         let args = c.args && typeof c.args === "object" && !Array.isArray(c.args) ? c.args : {};
         if (name === "DeferExecuteTool") {
@@ -40754,8 +40774,11 @@ async function* v5Events(body, { dev, site, v5, req, tools: reqTools = [], signa
           const declared = [...tools.values()].find((t) => t.name.toLowerCase() === name.toLowerCase());
           if (declared) name = declared.name;
         }
-        return { index: i, id: c.id || "call_" + randomBytes(8).toString("hex"), type: "function", function: { name, arguments: JSON.stringify(args) } };
-      }).filter((c) => c.function.name && c.function.name !== "DeferExecuteTool");
+        if (!name || name === "DeferExecuteTool" || isTraeV5Slot(name, tools)) continue;
+        // Re-index surviving calls densely from 0 so clients reading by index
+        // never see a gap when a placeholder slot preceded a real call.
+        tcs.push({ index: tcs.length, id: c.id || "call_" + randomBytes(8).toString("hex"), type: "function", function: { name, arguments: JSON.stringify(args) } });
+      }
       if (tcs.length) {
         const held = takeHeldText();
         if (held) yield { event: "output", data: { response: held } };
@@ -40787,6 +40810,13 @@ async function* v5Events(body, { dev, site, v5, req, tools: reqTools = [], signa
 }
 
 // ---- adapter-side helpers ----
+function traeV5IsOverlong(code, message) {
+  const c = String(code ?? "").trim();
+  const m = String(message ?? "");
+  if (c === "4026" || c === "V5_COMPACTION_REQUIRED") return true;
+  if (c === "4011" && /\[\s*U001\s*\]/i.test(m)) return true;
+  return /\bcontext\s+(?:length|window)\b.*(?:exceeded|too\s+long|maximum\s+limit)/i.test(m);
+}
 function traeV5ContextOverflowMessage(msg, code) {
   const suffix = code !== null && code !== void 0 && code !== "" ? ` (code=${code})` : "";
   if (/\b(?:maximum|max)(?:\s+(?:allowed|supported))?\s+context\s+(?:length|window)\b|\b(?:input|prompt|request)\s+(?:is\s+)?too\s+(?:long|large)\s+for\s+(?:this|the)\s+model\b/i.test(msg)) {
@@ -40830,7 +40860,7 @@ function traeV5HttpFailure(fail) {
   const code = fail?.code ?? "";
   const msg = fail?.message || `HTTP ${status}`;
   const detail = code !== "" ? `code=${code} ${msg}` : msg;
-  if (String(code) === "4026" || code === "V5_COMPACTION_REQUIRED") {
+  if (traeV5IsOverlong(code, msg)) {
     return new LlmError8(traeV5ContextOverflowMessage(msg, code), "INVALID_REQUEST", { status: 400 });
   }
   if (code === "V5_STALL") {
@@ -40852,11 +40882,11 @@ async function* traeV5WireEvents(events) {
         err.__traeV5WrongFunction = true;
         throw err;
       }
+      if (traeV5IsOverlong(code, msg)) {
+        throw new LlmError8(traeV5ContextOverflowMessage(msg, code), "INVALID_REQUEST", { status: 400 });
+      }
       if (isTraeU002(code, msg) || /\baccess_rejected\b/i.test(msg)) {
         throw new LlmError8(`trae v5: ${msg}${code !== null && code !== undefined && code !== "" ? ` (code=${code})` : ""}`, "trae_access_rejected", { status: 422 });
-      }
-      if (String(code) === "4026" || code === "V5_COMPACTION_REQUIRED") {
-        throw new LlmError8(traeV5ContextOverflowMessage(msg, code), "INVALID_REQUEST", { status: 400 });
       }
       if (code === "V5_STALL") {
         throw new LlmError8(traeV5TimeoutMessage(msg, code), "TIMEOUT", { status: 504 });
@@ -41628,7 +41658,9 @@ function isTraeSessionDeadError(code, message) {
   return false;
 }
 function isTraeU002(code, message) {
-  return String(code) === "4011" && /\baccess_rejected(?:\s*\[\s*U002\s*\])?/i.test(String(message ?? ""));
+  const m = String(message ?? "");
+  if (/\[\s*U001\s*\]/i.test(m)) return false;
+  return String(code) === "4011" && /\baccess_rejected(?:\s*\[\s*U002\s*\])?/i.test(m);
 }
 function traeAccessRejected() {
   // DSH 会将 HTTP 401/403 或 SSE 文案中的同类状态码统一显示为密钥无效；
@@ -42931,6 +42963,9 @@ var TraeAdapter = class extends LlmAdapter5 {
               if (String(fail.code) === "5900000" || String(fail.code) === "4001" || String(fail.code) === "4023") {
                 if (fnIndex < fnList.length - 1) { fnIndex++; continue; }
               }
+              if (traeV5IsOverlong(fail.code, fail.message)) {
+                return { failure: { kind: "overlong", fail, status: 400 } };
+              }
               if (kind === "access-rejected") throw traeAccessRejected();
               return { failure: { kind, fail, status: res.status } };
             }
@@ -42940,6 +42975,9 @@ var TraeAdapter = class extends LlmAdapter5 {
           const { kind, fail } = classifyV5(res, text);
           if (String(fail.code) === "5900000" || String(fail.code) === "4001" || String(fail.code) === "4023") {
             if (fnIndex < fnList.length - 1) { fnIndex++; continue; }
+          }
+          if (traeV5IsOverlong(fail.code, fail.message)) {
+            return { failure: { kind: "overlong", fail, status: 400 } };
           }
           if (kind === "access-rejected") throw traeAccessRejected();
           return { failure: { kind, fail, status: res.status } };
@@ -42951,7 +42989,7 @@ var TraeAdapter = class extends LlmAdapter5 {
       return { empty: true };
     };
     const buildHttpFailureV5 = (fail, kind, allExhausted) => {
-      if (String(fail?.code) === "4026" || fail?.code === "V5_COMPACTION_REQUIRED") {
+      if (traeV5IsOverlong(fail?.code, fail?.message)) {
         return new LlmError8(traeV5ContextOverflowMessage(String(fail?.message ?? ""), fail?.code), "INVALID_REQUEST", { status: 400 });
       }
       if (fail?.code === "V5_STALL") {

@@ -649,3 +649,31 @@ test('toOpenAiSse emits : keepalive comments during slow thinking pauses without
     else process.env.DSH_SSE_KEEPALIVE_MS = prev
   }
 })
+
+test('adapter.stream V5 sends 16 available_tool_list slots and classifies HTTP 4011 [U001] as context overflow (400)', async () => {
+  const seenToolLists = []
+  const { adapter } = buildHarness({
+    fetchImpl: async (_url, init) => {
+      const opened = JSON.parse(unseal(init.body, init.headers.get('x-request-pin'), init.headers.get('x-requested-at')))
+      seenToolLists.push(opened.run_context.capabilities.available_tool_list)
+      return makeSseResponse([sse([
+        { event: 'output_text_delta', data: { delta: 'ok' } },
+        { event: 'request_completion', data: { status: 'completed', finish_reason: 'stop' } },
+      ])])
+    },
+  })
+  await collect(adapter, { model: 'Doubao-Seed-Code', messages: [{ role: 'user', content: 'hi' }] })
+  assert.equal(seenToolLists.length, 1)
+  assert.equal(seenToolLists[0].length, 16)
+  assert.equal(seenToolLists[0][0], 'ToolSearch')
+  assert.equal(seenToolLists[0][1], 'DeferExecuteTool')
+  assert.equal(seenToolLists[0][15], '__trae_client_tool_slot_13')
+
+  const { adapter: overlongAdapter } = buildHarness({
+    fetchImpl: async () => makeErrorResponse(403, JSON.stringify({ code: 4011, message: 'access_rejected [U001]' })),
+  })
+  await assert.rejects(
+    collect(overlongAdapter, { model: 'Doubao-Seed-Code', messages: [{ role: 'user', content: 'huge prompt' }] }),
+    (err) => err.code === 'INVALID_REQUEST' && err.status === 400 && /maximum context length/i.test(err.message)
+  )
+})

@@ -201,7 +201,8 @@ test('V5 v5Request shapes model aliases, effort levels, tool bridge and image fa
   assert.match(opened.input.user_message.messages[0].text_content, /be brief/)
   assert.match(opened.input.user_message.messages[0].text_content, /User: hello/)
   assert.match(opened.input.user_message.messages[0].text_content, /ToolSearch/)
-  assert.deepEqual(opened.run_context.capabilities.available_tool_list, ['ToolSearch', 'DeferExecuteTool'])
+  const expectedToolList = ['ToolSearch', 'DeferExecuteTool', ...Array.from({ length: 14 }, (_, i) => `__trae_client_tool_slot_${i}`)]
+  assert.deepEqual(opened.run_context.capabilities.available_tool_list, expectedToolList)
   assert.deepEqual(opened.run_context.capabilities.mcp_tool_names, { client: ['Read', 'Bash'] })
   assert.equal(opened.run_context.capabilities.mcp_tools[0].tools[0].name, 'Read')
   assert.equal(opened.run_context.capabilities.mcp_tools[0].tools[0].input_schema.includes('"path"'), true)
@@ -209,9 +210,11 @@ test('V5 v5Request shapes model aliases, effort levels, tool bridge and image fa
   for (const [e, want] of [['low', 'light'], ['medium', 'high'], ['high', 'high'], ['', 'high'], ['bogus', 'high']]) {
     assert.equal(v5Request(req, A, SITE, 'glm-5.2', { effort: e }).obj.options.reasoning_effort_level, want, `effort ${e}`)
   }
-  // no tools → no bridge
+  // no tools → available_tool_list still padded to 16 slots (Trae CN refuses <10 with 4011 U002), while mcp_tools stays empty
   const bare = v5Request({ messages: [{ role: 'user', content: 'hi' }] }, A, SITE, 'glm-5.2', { fn: 'solo_agent' })
-  assert.deepEqual(bare.obj.run_context.capabilities.available_tool_list, [])
+  assert.deepEqual(bare.obj.run_context.capabilities.available_tool_list, expectedToolList)
+  assert.deepEqual(bare.obj.run_context.capabilities.mcp_tools, [])
+  assert.deepEqual(bare.obj.run_context.capabilities.mcp_tool_names, {})
   // images without ids degrade to placeholder text, never dropped silently
   const withImage = v5Request({ messages: [{ role: 'user', content: [{ type: 'text', text: 'look' }, { type: 'image_url', image_url: { url: 'data:image/png;base64,iVBORw0KGgo=' } }] }] }, A, SITE, 'glm-5.2', { fn: 'solo_agent', sees: true, imageIds: new Map() })
   assert.match(withImage.obj.input.user_message.messages[0].text_content, /\[an image, which this model can't see\]/)
@@ -647,4 +650,88 @@ test('V5 native image upload: pure-JS CRC32 matches zlib, 3-step upload + rename
     { fetchImpl: async () => ({ ok: false, status: 503, async text() { return 'down' } }), cache: new Map() }
   )
   assert.equal(degraded.size, 0)
+})
+
+test('V5 drops placeholder tool slot calls (bare and via DeferExecuteTool) and densely re-indexes surviving calls', async () => {
+  const { v5Events, v5Request } = v5HelpersPatched(120000)
+  const tools = [{ type: 'function', function: { name: 'Read', description: 'read', parameters: { type: 'object', properties: { path: { type: 'string' } } } } }]
+  const req = { messages: [{ role: 'user', content: 'read a.txt' }], tools }
+  const v5 = v5Request(req, A, SITE, 'glm-5.2', { fn: 'solo_agent' })
+  const collectEv = async (events) => {
+    const out = []
+    for await (const e of v5Events(makeBody([sseOf(events)]), { dev: A, site: SITE, v5, req, tools })) out.push(e)
+    return out
+  }
+  const toolCallsOf = (out) => out.filter((e) => e.event === 'output' && e.data.tool_calls).flatMap((e) => e.data.tool_calls)
+
+  // 1) Bare placeholder slot call is never delivered as a client tool call or undeclared-tool error
+  const bareOut = await collectEv([
+    { event: 'tool_call_delta', data: { tool_call_id: 'tc1', tool_name: '__trae_client_tool_slot_0', arguments_delta: '{}' } },
+    { event: 'request_completion', data: { status: 'completed', finish_reason: 'tool_calls' } },
+  ])
+  assert.deepEqual(toolCallsOf(bareOut), [])
+  assert.equal(bareOut.some((e) => e.event === 'error' && /did not declare/i.test(e.data?.message || '')), false)
+
+  // 2) Placeholder slot wrapped in DeferExecuteTool with text: slot is dropped, text still delivered
+  const deferSlotWithText = await collectEv([
+    { event: 'output_text_delta', data: { delta: '已经处理完成' } },
+    { event: 'tool_call_delta', data: { tool_call_id: 'tc1', tool_name: 'DeferExecuteTool', arguments_delta: '{"toolName":"__trae_client_tool_slot_3","params":{}}' } },
+    { event: 'request_completion', data: { status: 'completed', finish_reason: 'tool_calls' } },
+  ])
+  assert.deepEqual(toolCallsOf(deferSlotWithText), [])
+  assert.equal(deferSlotWithText.filter((e) => e.event === 'output' && e.data.response).map((e) => e.data.response).join(''), '已经处理完成')
+  assert.equal(deferSlotWithText.at(-1)?.data.finish_reason, 'stop')
+
+  // 3) Mixed [placeholder slot, real Read]: slot is dropped and Read gets dense index 0
+  const mixedOut = await collectEv([
+    { event: 'tool_call_delta', data: { tool_call_id: 'tc1', tool_name: 'DeferExecuteTool', arguments_delta: '{"toolName":"__trae_client_tool_slot_3","params":{}}' } },
+    { event: 'tool_call_delta', data: { tool_call_id: 'tc2', tool_name: 'DeferExecuteTool', arguments_delta: '{"toolName":"Read","params":{"path":"a.txt"}}' } },
+    { event: 'request_completion', data: { status: 'completed', finish_reason: 'tool_calls' } },
+  ])
+  const calls = toolCallsOf(mixedOut)
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].index, 0)
+  assert.equal(calls[0].function.name, 'Read')
+  assert.equal(calls[0].function.arguments, '{"path":"a.txt"}')
+})
+
+test('V5 mergeV5Args merges sparse arrays and nested arrays by index without losing prior items', () => {
+  const { mergeV5Args } = v5HelpersPatched(120000)
+  const merged = mergeV5Args([
+    '{"toolName":"Batch","params":{"items":[{"path":"a.txt","body":"hel"}]}}',
+    '{"params":{"items":[{"body":"lo"},{"path":"b.txt"}]}}',
+    '{"params":{"items":[{},{"body":"world"}]}}',
+  ])
+  assert.deepEqual(merged, {
+    toolName: 'Batch',
+    params: {
+      items: [
+        { path: 'a.txt', body: 'hello' },
+        { path: 'b.txt', body: 'world' },
+      ],
+    },
+  })
+
+  // Nested arrays also merge by index
+  const nested = mergeV5Args([
+    '{"matrix":[[{"v":"a"}]]}',
+    '{"matrix":[[{},{"v":"b"}],[{"v":"c"}]]}',
+  ])
+  assert.deepEqual(nested, {
+    matrix: [[{ v: 'a' }, { v: 'b' }], [{ v: 'c' }]],
+  })
+})
+
+test('V5 classifies 4011 [U001] as context overflow (400) instead of terminal access_rejected (422)', async () => {
+  const h = v5HelpersPatched(120000)
+  const one = async function* (ev) { yield ev }
+  await assert.rejects(async () => {
+    for await (const _ of h.traeV5WireEvents(one({ event: 'error', data: { code: 4011, message: 'access_rejected [U001]' } }))) { /* ignore */ }
+  }, (err) => err.code === 'INVALID_REQUEST' && err.status === 400
+    && /prompt is too long for this model/i.test(err.message)
+    && /maximum context length/i.test(err.message))
+  const httpErr = h.traeV5HttpFailure({ status: 403, code: 4011, message: 'access_rejected [U001]' })
+  assert.equal(httpErr.code, 'INVALID_REQUEST')
+  assert.equal(httpErr.status, 400)
+  assert.match(httpErr.message, /maximum context length/i)
 })

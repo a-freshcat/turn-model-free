@@ -1,5 +1,18 @@
 # 版本变更
 
+## v1.7.5 — 2027-01-02
+
+### 修复 TRAE 国内版 V5 再次返回 `4011 access_rejected [U002]`（移植自 Magpie 0.2.105–0.2.121）
+
+- **填充 `available_tool_list` 至 16 项**：TRAE CN 服务端自 2026-12-29 起对 `/api/agent/v5/generate` 新增校验，当 `run_context.capabilities.available_tool_list` 少于 10 项时会直接返回 `HTTP 403 {"code":4011,"message":"access_rejected [U002]"}`。现在无论是否声明客户端工具，均固定发送 16 项（`ToolSearch`、`DeferExecuteTool` + 14 个 `__trae_client_tool_slot_0..13` 占位名，不写入 `mcp_tools`）。
+- **过滤占位槽位误调用并重排索引**：`v5Events` 自动丢弃模型对占位槽位的裸调用或经 `DeferExecuteTool` 包装的调用，不将其透传给客户端也不误报“未声明工具”，并将剩余真实工具调用的 `index` 从 `0` 起连续重排。
+- **修复 V5 流式嵌套/稀疏数组工具参数合并**：升级 `mergeV5Value` 支持按索引递归合并嵌套数组与 `{}` 稀疏占位元素，避免长数组参数在分片 `tool_call_delta` 中被最后一片覆盖。
+- **区分 `4011 [U001]` 上下文超长与 `4011 [U002]` 访问拒绝**：`4011 [U001]` 与含 `context length exceeded` 语义的错误统一返回 `400 INVALID_REQUEST`（附带 DSH 自动压缩可识别的文案），不再被误判为不可重试的 `422 trae_access_rejected`。
+
+### 回归测试
+
+- 扩充 `trae-v5-core.test.mjs` 与 `trae-v5-adapter.test.mjs`（共 55 项 Node 测试全绿），覆盖 16 槽位填充、占位调用过滤与索引重排、稀疏/嵌套数组增量合并及 `4011 [U001]` 上下文超长分类。
+
 ## v1.7.4 — 2026-12-29
 
 ### TRAE 国内版 V5 原生识图
